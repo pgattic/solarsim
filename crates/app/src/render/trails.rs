@@ -80,8 +80,12 @@ fn configure_gizmos(mut store: ResMut<GizmoConfigStore>) {
     cfg.line.width = 1.5;
 }
 
-fn toggle_frame(keys: Res<ButtonInput<KeyCode>>, mut frame: ResMut<TrailFrame>) {
-    if keys.just_pressed(KeyCode::KeyT) {
+fn toggle_frame(
+    keys: Res<ButtonInput<KeyCode>>,
+    kb: Res<crate::ui::UiHasKeyboard>,
+    mut frame: ResMut<TrailFrame>,
+) {
+    if !kb.0 && keys.just_pressed(KeyCode::KeyT) {
         *frame = match *frame {
             TrailFrame::Inertial => TrailFrame::RelativeToFocus,
             TrailFrame::RelativeToFocus => TrailFrame::Inertial,

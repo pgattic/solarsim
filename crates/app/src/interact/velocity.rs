@@ -1,7 +1,386 @@
+//! Velocity arrow + draggable tip, trajectory prediction, circularize and mass-scaling hotkeys.
+use super::{AutoPaused, Gesture, InteractSet};
+use crate::camera::CameraInputBlocked;
+use crate::coords::{from_render, to_render};
+use crate::sim::{RenderOrigin, Selected, SimSet, SimState, TimeWarp};
+use crate::ui::{UiHasKeyboard, UiHasPointer};
 use bevy::prelude::*;
+use physics::{BodyId, BodyKind, DVec3, G, StepConfig, YEAR, kepler};
+
+pub const PX_MIN: f32 = 40.0;
+pub const PX_MAX: f32 = 200.0;
+const LOG_MIN: f64 = 2.0; // 100 m/s
+const LOG_SPAN: f64 = 3.5; // up to ~316 km/s
+const HANDLE_PX: f32 = 8.0;
+const GRAB_PX: f32 = 10.0;
+const SAMPLES: usize = 400;
+
+/// Gizmo group drawn on top of everything (interaction overlays).
+#[derive(Default, Reflect, GizmoConfigGroup)]
+pub struct AimGizmos;
+
+/// On-screen arrow length (px) for a relative speed (m/s): logarithmic, clamped to 40..200 px.
+pub fn arrow_px(speed: f64) -> f32 {
+    let s = ((speed.max(1.0).log10() - LOG_MIN) / LOG_SPAN).clamp(0.0, 1.0) as f32;
+    PX_MIN + (PX_MAX - PX_MIN) * s
+}
+
+/// Inverse of `arrow_px`.
+pub fn speed_from_px(px: f32) -> f64 {
+    let s = ((px - PX_MIN) / (PX_MAX - PX_MIN)).clamp(0.0, 1.0) as f64;
+    10f64.powf(LOG_MIN + LOG_SPAN * s)
+}
+
+/// Set a body's mass keeping its density; stars get main-sequence luminosity/temperature/radius.
+pub fn set_mass(b: &mut physics::Body, mass: f64) {
+    let mass = mass.max(1.0);
+    if b.is_star() {
+        let (l, r, t) = kepler::main_sequence(mass);
+        b.kind = BodyKind::Star { temp_k: t, luminosity_w: l };
+        b.radius = r;
+    } else {
+        b.radius *= (mass / b.mass).cbrt();
+    }
+    b.mass = mass;
+}
+
+/// Set the body's velocity to a circular orbit around its dominant attractor.
+pub fn circularize(sim: &mut SimState, id: BodyId) {
+    let Some(b) = sim.system.get(id) else { return };
+    let Some(a) = sim.system.dominant_attractor(b.pos, Some(id)).and_then(|a| sim.system.get(a)) else { return };
+    let v = a.vel + kepler::circular_velocity(b.pos - a.pos, a.mass, b.mass);
+    if let Some(b) = sim.system.get_mut(id) {
+        b.vel = v;
+    }
+}
+
+/// Camera geometry for converting pixels to world sizes.
+pub struct View {
+    pub pos: Vec3,
+    pub rot: Quat,
+    pub fov: f32,
+    pub height: f32,
+}
+
+impl View {
+    pub fn new(gt: &GlobalTransform, proj: &Projection, window: &Window) -> Self {
+        let fov = match proj {
+            Projection::Perspective(p) => p.fov,
+            _ => std::f32::consts::FRAC_PI_4,
+        };
+        let (_, rot, pos) = gt.to_scale_rotation_translation();
+        Self { pos, rot, fov, height: window.height().max(1.0) }
+    }
+
+    /// World units per screen pixel at point `p`.
+    pub fn px_world(&self, p: Vec3) -> f32 {
+        let depth = (p - self.pos).dot(self.rot * Vec3::NEG_Z).max(1e-6);
+        2.0 * (self.fov * 0.5).tan() * depth / self.height
+    }
+
+    pub fn forward(&self) -> Vec3 {
+        self.rot * Vec3::NEG_Z
+    }
+}
+
+/// Intersect a ray with the plane through `p0` with normal `n`.
+pub fn ray_plane(ray: Ray3d, p0: Vec3, n: Vec3) -> Option<Vec3> {
+    let d = ray.direction.as_vec3();
+    let denom = n.dot(d);
+    if denom.abs() < 1e-4 {
+        return None;
+    }
+    let t = n.dot(p0 - ray.origin) / denom;
+    (t > 0.0).then(|| ray.origin + d * t)
+}
+
+/// Velocity being aimed (relative to the attractor) while `Gesture::AimingVelocity`.
+#[derive(Resource, Default)]
+pub struct Aim {
+    pub rel_vel: Option<DVec3>,
+}
+
+#[derive(Resource, Default)]
+struct Prediction {
+    body: Option<BodyId>,
+    att: Option<BodyId>,
+    points: Vec<DVec3>,
+    hit: Option<DVec3>,
+    timer: f32,
+}
 
 pub struct VelocityPlugin;
 
 impl Plugin for VelocityPlugin {
-    fn build(&self, _app: &mut App) {}
+    fn build(&self, app: &mut App) {
+        app.init_gizmo_group::<AimGizmos>()
+            .init_resource::<Aim>()
+            .init_resource::<Prediction>()
+            .add_systems(Startup, |mut store: ResMut<GizmoConfigStore>| {
+                let (cfg, _) = store.config_mut::<AimGizmos>();
+                cfg.line.width = 2.0;
+                cfg.depth_bias = -1.0;
+            })
+            .add_systems(
+                Update,
+                (velocity_input, predict, draw_prediction)
+                    .chain()
+                    .in_set(InteractSet)
+                    .after(SimSet::Sync),
+            );
+    }
+}
+
+fn orange(a: f32) -> Color {
+    Color::srgba(1.0, 0.55, 0.12, a)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn velocity_input(
+    keys: Res<ButtonInput<KeyCode>>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    ui: Res<UiHasPointer>,
+    kb: Res<UiHasKeyboard>,
+    selected: Res<Selected>,
+    origin: Res<RenderOrigin>,
+    mut sim: ResMut<SimState>,
+    mut warp: ResMut<TimeWarp>,
+    mut auto: ResMut<AutoPaused>,
+    mut gesture: ResMut<Gesture>,
+    mut aim: ResMut<Aim>,
+    mut blocked: ResMut<CameraInputBlocked>,
+    window: Single<&Window>,
+    cam: Single<(&Camera, &GlobalTransform, &Projection), With<Camera3d>>,
+    mut gizmos: Gizmos<AimGizmos>,
+) {
+    let end_aim = |gesture: &mut Gesture, aim: &mut Aim, warp: &mut TimeWarp, auto: &mut AutoPaused| {
+        if *gesture == Gesture::AimingVelocity {
+            *gesture = Gesture::Idle;
+        }
+        aim.rel_vel = None;
+        if auto.0 {
+            warp.paused = false;
+            auto.0 = false;
+        }
+    };
+    let Some(id) = selected.0 else {
+        end_aim(&mut gesture, &mut aim, &mut warp, &mut auto);
+        return;
+    };
+    let Some(b) = sim.system.get(id) else {
+        end_aim(&mut gesture, &mut aim, &mut warp, &mut auto);
+        return;
+    };
+    let Some(att) = sim.system.dominant_attractor(b.pos, Some(id)).and_then(|a| sim.system.get(a)) else {
+        return;
+    };
+    let (att_vel, body_pos) = (att.vel, b.pos);
+    let rel_vel = b.vel - att.vel;
+
+    let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
+    if !kb.0 && !ctrl {
+        if keys.just_pressed(KeyCode::KeyC) {
+            circularize(&mut sim, id);
+            return;
+        }
+        let up = keys.any_just_pressed([KeyCode::Equal, KeyCode::NumpadAdd]);
+        let down = keys.any_just_pressed([KeyCode::Minus, KeyCode::NumpadSubtract]);
+        if up || down {
+            if let Some(b) = sim.system.get_mut(id) {
+                let m = b.mass * if up { 1.5 } else { 1.0 / 1.5 };
+                set_mass(b, m);
+            }
+            return;
+        }
+    }
+
+    let (camera, gt, proj) = *cam;
+    let view = View::new(gt, proj, &window);
+    let body_r = to_render(body_pos, origin.0);
+    let k_body = view.px_world(body_r);
+
+    let aiming = *gesture == Gesture::AimingVelocity;
+    let cursor = window.cursor_position();
+
+    // Update the aimed velocity while dragging.
+    if aiming {
+        blocked.0 = true;
+        if !buttons.pressed(MouseButton::Left) {
+            if let Some(v) = aim.rel_vel
+                && let Some(b) = sim.system.get_mut(id)
+            {
+                b.vel = att_vel + v;
+            }
+            end_aim(&mut gesture, &mut aim, &mut warp, &mut auto);
+        } else if let Some(c) = cursor
+            && let Ok(ray) = camera.viewport_to_world(gt, c)
+        {
+            let n = if ctrl { Vec3::Y } else { view.forward() };
+            if let Some(hit) = ray_plane(ray, body_r, n) {
+                let off = hit - body_r;
+                if off.length() > 1e-9 {
+                    let px = (off.length() / k_body).clamp(PX_MIN, PX_MAX);
+                    let dir = from_render(off).normalize();
+                    aim.rel_vel = Some(dir * speed_from_px(px));
+                }
+            }
+        }
+    }
+
+    // Arrow geometry (current or pending velocity).
+    let shown = if *gesture == Gesture::AimingVelocity { aim.rel_vel.unwrap_or(rel_vel) } else { rel_vel };
+    let mut dir = to_render(shown, DVec3::ZERO).normalize_or_zero();
+    if dir == Vec3::ZERO {
+        dir = view.rot * Vec3::X;
+    }
+    let px = arrow_px(shown.length());
+    let tip = body_r + dir * px * k_body;
+    let aiming = *gesture == Gesture::AimingVelocity;
+    let col = orange(if aiming { 1.0 } else { 0.85 });
+    gizmos.arrow(body_r, tip, col);
+    let hr = HANDLE_PX * view.px_world(tip);
+    gizmos.circle(Isometry3d::new(tip, view.rot), hr, col).resolution(24);
+    if aiming {
+        gizmos.circle(Isometry3d::new(tip, view.rot), hr * 0.5, col).resolution(16);
+    }
+
+    // Grab the handle.
+    if *gesture == Gesture::Idle
+        && !ui.0
+        && buttons.just_pressed(MouseButton::Left)
+        && let Some(c) = cursor
+        && let Ok(tip_px) = camera.world_to_viewport(gt, tip)
+        && tip_px.distance(c) <= GRAB_PX
+    {
+        *gesture = Gesture::AimingVelocity;
+        aim.rel_vel = Some(rel_vel);
+        blocked.0 = true;
+        if !warp.paused {
+            warp.paused = true;
+            auto.0 = true;
+        }
+    }
+}
+
+/// Estimated time horizon (s) for one and a half orbits, or a capped estimate if unbound.
+fn horizon(r: f64, rel_vel: DVec3, mu: f64) -> f64 {
+    let v = rel_vel.length().max(1.0);
+    let eps = 0.5 * v * v - mu / r;
+    if eps < 0.0 {
+        let a = -mu / (2.0 * eps);
+        (1.5 * std::f64::consts::TAU * (a * a * a / mu).sqrt()).clamp(60.0, 400.0 * YEAR)
+    } else {
+        (10.0 * r / v).clamp(60.0, 30.0 * YEAR)
+    }
+}
+
+fn predict(
+    time: Res<Time>,
+    selected: Res<Selected>,
+    sim: Res<SimState>,
+    aim: Res<Aim>,
+    mut pred: ResMut<Prediction>,
+) {
+    let Some(id) = selected.0 else {
+        pred.body = None;
+        pred.points.clear();
+        pred.hit = None;
+        return;
+    };
+    let aiming = aim.rel_vel.is_some();
+    pred.timer += time.delta_secs();
+    if !aiming && pred.timer < 0.1 && pred.body == Some(id) {
+        return;
+    }
+    pred.timer = 0.0;
+    pred.body = Some(id);
+    pred.points.clear();
+    pred.hit = None;
+    pred.att = None;
+    let Some(b) = sim.system.get(id) else { return };
+    let Some(att) = sim.system.dominant_attractor(b.pos, Some(id)).and_then(|a| sim.system.get(a)) else {
+        return;
+    };
+    let (att_id, att_mass, att_vel, att_pos) = (att.id, att.mass, att.vel, att.pos);
+    let rel_vel = aim.rel_vel.unwrap_or(b.vel - att_vel);
+    let r = (b.pos - att_pos).length().max(1.0);
+    let mu = G * (att_mass + b.mass);
+    let dt = horizon(r, rel_vel, mu) / SAMPLES as f64;
+
+    let mut sys = sim.system.clone();
+    sys.bodies.retain(|o| o.id == id || o.id == att_id || o.mass > 1e-6 * att_mass);
+    sys.config = StepConfig { eta: 0.03, max_substeps: 400 };
+    if let Some(sb) = sys.get_mut(id) {
+        sb.vel = att_vel + rel_vel;
+    }
+    pred.points.push(b.pos - att_pos);
+    for _ in 0..SAMPLES {
+        let report = sys.step(dt);
+        let a_pos = sys.get(att_id).map(|a| a.pos);
+        if let Some(ev) = report.collisions.iter().find(|e| e.survivor == id || e.absorbed == id) {
+            pred.hit = Some(ev.pos - a_pos.unwrap_or(ev.pos));
+            break;
+        }
+        let (Some(sb), Some(ap)) = (sys.get(id), a_pos) else { break };
+        pred.points.push(sb.pos - ap);
+        if report.throttled {
+            break;
+        }
+    }
+    pred.att = Some(att_id);
+}
+
+fn draw_prediction(
+    pred: Res<Prediction>,
+    sim: Res<SimState>,
+    origin: Res<RenderOrigin>,
+    window: Single<&Window>,
+    cam: Single<(&GlobalTransform, &Projection), With<Camera3d>>,
+    mut gizmos: Gizmos<AimGizmos>,
+) {
+    let Some(att) = pred.att.and_then(|a| sim.system.get(a)) else { return };
+    if pred.points.len() < 2 {
+        return;
+    }
+    let base = to_render(att.pos, origin.0);
+    let col = Color::srgba(0.75, 0.95, 1.0, 0.6);
+    let pts: Vec<Vec3> = pred.points.iter().map(|p| base + to_render(*p, DVec3::ZERO)).collect();
+    for seg in pts.windows(2).step_by(2) {
+        gizmos.line(seg[0], seg[1], col);
+    }
+    if let Some(h) = pred.hit {
+        let (gt, proj) = *cam;
+        let view = View::new(gt, proj, &window);
+        let p = base + to_render(h, DVec3::ZERO);
+        let s = 6.0 * view.px_world(p);
+        let (r, u) = (view.rot * Vec3::X * s, view.rot * Vec3::Y * s);
+        let red = Color::srgb(1.0, 0.15, 0.1);
+        gizmos.line(p - r - u, p + r + u, red);
+        gizmos.line(p - r + u, p + r - u, red);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arrow_scaling_inverts() {
+        for v in [1.0e3, 1.0e4, 3.0e4, 1.0e5] {
+            let px = arrow_px(v);
+            assert!((PX_MIN..=PX_MAX).contains(&px));
+            let back = speed_from_px(px);
+            assert!((back / v - 1.0).abs() < 1e-3, "{v} -> {px} -> {back}");
+        }
+        assert_eq!(arrow_px(0.0), PX_MIN);
+        assert_eq!(arrow_px(1e12), PX_MAX);
+    }
+
+    #[test]
+    fn mass_scaling_keeps_density() {
+        let mut b = physics::Body::new("x", BodyKind::Rocky, 1e24, 6e6, DVec3::ZERO, DVec3::ZERO);
+        let d = b.density();
+        set_mass(&mut b, 1.5e24);
+        assert!((b.density() / d - 1.0).abs() < 1e-9);
+    }
 }

@@ -1,7 +1,396 @@
+//! Selection, focus-by-click, body dragging, highlight ring and name labels.
+use super::{AutoPaused, Gesture, InteractSet};
+use crate::camera::CameraInputBlocked;
+use crate::coords::{from_render, to_render};
+use crate::render::UnitSphere;
+use crate::sim::{BodyLink, BodyRemoved, Focus, RenderOrigin, Selected, SimSet, SimState, TimeWarp};
 use bevy::prelude::*;
+use physics::BodyId;
+
+/// Pixels of movement that turn a click into a drag.
+const DRAG_PX: f32 = 4.0;
+/// Screen-space pick radius for tiny bodies.
+const PICK_PX: f32 = 12.0;
+const DOUBLE_CLICK_S: f64 = 0.35;
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum PressKind {
+    Click,
+    Drag,
+}
+
+/// Click vs drag classification from press/current cursor positions.
+pub fn classify(press: Vec2, now: Vec2) -> PressKind {
+    if press.distance(now) < DRAG_PX { PressKind::Click } else { PressKind::Drag }
+}
+
+/// Closest candidate (id, screen position) within `radius` px of the cursor.
+pub fn pick_screen(cursor: Vec2, candidates: &[(BodyId, Vec2)], radius: f32) -> Option<BodyId> {
+    candidates
+        .iter()
+        .map(|(id, p)| (*id, p.distance(cursor)))
+        .filter(|(_, d)| *d <= radius)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(id, _)| id)
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+struct Pick<'w, 's> {
+    ray_cast: MeshRayCast<'w, 's>,
+    sphere: Res<'w, UnitSphere>,
+    meshes: Query<'w, 's, &'static Mesh3d>,
+    parents: Query<'w, 's, &'static ChildOf>,
+    links: Query<'w, 's, &'static BodyLink>,
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+struct Pause<'w> {
+    gesture: ResMut<'w, Gesture>,
+    warp: ResMut<'w, TimeWarp>,
+    auto: ResMut<'w, AutoPaused>,
+}
+
+#[derive(Component)]
+struct SelLabel(bool); // true = selected label, false = focus label
+
+#[derive(Default)]
+struct PressState {
+    active: bool,
+    pos: Vec2,
+    body: Option<BodyId>,
+    /// Body was already selected when pressed (so a drag moves it).
+    moving_ok: bool,
+    dragging: bool,
+    grab: Vec3,
+    restore_focus: Option<BodyId>,
+}
+
+#[derive(Resource, Default)]
+struct Hover(Option<BodyId>);
 
 pub struct SelectPlugin;
 
 impl Plugin for SelectPlugin {
-    fn build(&self, _app: &mut App) {}
+    fn build(&self, app: &mut App) {
+        app.add_plugins(MeshPickingPlugin)
+            .init_resource::<Hover>()
+            .add_systems(Startup, spawn_labels)
+            .add_systems(
+                Update,
+                (interact, keys, highlight)
+                    .chain()
+                    .in_set(InteractSet)
+                    .after(SimSet::Sync),
+            );
+    }
+}
+
+fn spawn_labels(mut commands: Commands) {
+    for (sel, a) in [(true, 0.95), (false, 0.5)] {
+        commands.spawn((
+            SelLabel(sel),
+            Text::new(""),
+            TextFont { font_size: FontSize::Px(14.0), ..default() },
+            TextColor(Color::srgba(0.4, 0.9, 1.0, a)),
+            Node { position_type: PositionType::Absolute, ..default() },
+            Visibility::Hidden,
+            Pickable::IGNORE,
+        ));
+    }
+}
+
+fn body_ids_screen(
+    sim: &SimState,
+    origin: Vec3Origin,
+    camera: &Camera,
+    gt: &GlobalTransform,
+) -> Vec<(BodyId, Vec2)> {
+    sim.system
+        .bodies
+        .iter()
+        .filter_map(|b| {
+            let p = to_render(b.pos, origin.0);
+            camera.world_to_viewport(gt, p).ok().map(|s| (b.id, s))
+        })
+        .collect()
+}
+
+struct Vec3Origin(physics::DVec3);
+
+fn plane_hit(ray: Ray3d, origin: Vec3, normal: Vec3) -> Option<Vec3> {
+    let d = ray.direction.dot(normal);
+    if d.abs() < 1e-6 {
+        return None;
+    }
+    let t = (origin - ray.origin).dot(normal) / d;
+    (t > 0.0).then(|| ray.origin + *ray.direction * t)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn interact(
+    time: Res<Time<Real>>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    window: Single<&Window>,
+    cam: Single<(&Camera, &GlobalTransform), With<Camera3d>>,
+    mut pk: Pick,
+    ui: Res<crate::ui::UiHasPointer>,
+    origin: Res<RenderOrigin>,
+    mut sim: ResMut<SimState>,
+    mut selected: ResMut<Selected>,
+    mut focus: ResMut<Focus>,
+    mut blocked: ResMut<CameraInputBlocked>,
+    mut ps: Pause,
+    mut hover: ResMut<Hover>,
+    mut st: Local<PressState>,
+    mut last_click: Local<Option<(f64, BodyId)>>,
+) {
+    let Pause { gesture, warp, auto } = &mut ps;
+    let Pick { ray_cast, sphere, meshes, parents, links } = &mut pk;
+    let (camera, gt) = *cam;
+    let ui_hot = ui.0;
+    let cursor = window.cursor_position();
+
+    // Hover / pick under the cursor.
+    let pick = |cursor: Vec2, sim: &SimState, ray_cast: &mut MeshRayCast| -> Option<BodyId> {
+        if let Ok(ray) = camera.viewport_to_world(gt, cursor) {
+            let filter = |e: Entity| meshes.get(e).is_ok_and(|m| m.0 == sphere.0);
+            let settings = MeshRayCastSettings::default().with_filter(&filter);
+            if let Some((e, _)) = ray_cast.cast_ray(ray, &settings).first() {
+                let mut cur = *e;
+                loop {
+                    if let Ok(l) = links.get(cur) {
+                        return Some(l.0);
+                    }
+                    match parents.get(cur) {
+                        Ok(p) => cur = p.parent(),
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        pick_screen(cursor, &body_ids_screen(sim, Vec3Origin(origin.0), camera, gt), PICK_PX)
+    };
+
+    let idle = **gesture == Gesture::Idle || **gesture == Gesture::MovingBody;
+    hover.0 = match cursor {
+        Some(c) if idle && !ui_hot && !st.dragging => pick(c, &sim, ray_cast),
+        _ => None,
+    };
+
+    // Press.
+    if buttons.just_pressed(MouseButton::Left) && idle && !ui_hot && let Some(c) = cursor {
+        let body = pick(c, &sim, ray_cast);
+        let mut grab = Vec3::ZERO;
+        if let Some(id) = body
+            && let Some(b) = sim.system.get(id)
+            && let Ok(ray) = camera.viewport_to_world(gt, c)
+        {
+            let bp = to_render(b.pos, origin.0);
+            if let Some(h) = plane_hit(ray, bp, *gt.forward()) {
+                grab = h - bp;
+            }
+        }
+        *st = PressState {
+            active: true,
+            pos: c,
+            body,
+            moving_ok: body.is_some() && body == selected.0,
+            dragging: false,
+            grab,
+            restore_focus: None,
+        };
+    }
+    if st.active && st.body.is_some() {
+        blocked.0 = true;
+    }
+
+    if st.active
+        && buttons.pressed(MouseButton::Left)
+        && let Some(c) = cursor
+        && let Some(id) = st.body
+    {
+        if !st.dragging && st.moving_ok && classify(st.pos, c) == PressKind::Drag {
+            st.dragging = true;
+            **gesture = Gesture::MovingBody;
+            if !warp.paused {
+                warp.paused = true;
+                auto.0 = true;
+            }
+            if *focus == Focus::Body(id)
+                && let Some(b) = sim.system.get(id)
+            {
+                st.restore_focus = Some(id);
+                *focus = Focus::Free(b.pos);
+            }
+        }
+        if st.dragging {
+            blocked.0 = true;
+            let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
+            if let Some(b) = sim.system.get_mut(id)
+                && let Ok(ray) = camera.viewport_to_world(gt, c)
+            {
+                let bp = to_render(b.pos, origin.0);
+                let (normal, grab) = if ctrl {
+                    (Vec3::Y, Vec3::new(st.grab.x, 0.0, st.grab.z))
+                } else {
+                    (*gt.forward(), st.grab)
+                };
+                if let Some(h) = plane_hit(ray, bp, normal) {
+                    b.pos += from_render(h - grab - bp);
+                }
+            }
+        }
+    }
+
+    // Release.
+    if st.active && !buttons.pressed(MouseButton::Left) {
+        if st.dragging {
+            if let Some(id) = st.restore_focus {
+                *focus = Focus::Body(id);
+            }
+            **gesture = Gesture::Idle;
+            if auto.0 {
+                auto.0 = false;
+                warp.paused = false;
+            }
+        } else if let Some(c) = cursor
+            && classify(st.pos, c) == PressKind::Click
+        {
+            let now = time.elapsed_secs_f64();
+            match st.body {
+                Some(id) => {
+                    selected.0 = Some(id);
+                    if last_click.is_some_and(|(t, b)| b == id && now - t < DOUBLE_CLICK_S) {
+                        *focus = Focus::Body(id);
+                        *last_click = None;
+                    } else {
+                        *last_click = Some((now, id));
+                    }
+                }
+                None => {
+                    selected.0 = None;
+                    *last_click = None;
+                }
+            }
+        }
+        st.active = false;
+        st.dragging = false;
+    }
+}
+
+fn keys(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut selected: ResMut<Selected>,
+    mut focus: ResMut<Focus>,
+    mut sim: ResMut<SimState>,
+    mut removed: MessageWriter<BodyRemoved>,
+    kb: Res<crate::ui::UiHasKeyboard>,
+) {
+    if kb.0 {
+        return;
+    }
+    if keys.just_pressed(KeyCode::Escape) {
+        selected.0 = None;
+    }
+    if keys.just_pressed(KeyCode::KeyF)
+        && let Some(id) = selected.0
+    {
+        *focus = Focus::Body(id);
+    }
+    if (keys.just_pressed(KeyCode::Delete) || keys.just_pressed(KeyCode::Backspace))
+        && let Some(id) = selected.0
+    {
+        if *focus == Focus::Body(id)
+            && let Some(b) = sim.system.get(id)
+        {
+            *focus = Focus::Free(b.pos);
+        }
+        if sim.system.remove(id).is_some() {
+            removed.write(BodyRemoved(id));
+        }
+        selected.0 = None;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn highlight(
+    mut gizmos: Gizmos,
+    sim: Res<SimState>,
+    origin: Res<RenderOrigin>,
+    selected: Res<Selected>,
+    focus: Res<Focus>,
+    hover: Res<Hover>,
+    roots: Query<&Transform, With<BodyLink>>,
+    cam: Single<(&Camera, &GlobalTransform), With<Camera3d>>,
+    mut labels: Query<(&SelLabel, &mut Text, &mut Node, &mut Visibility)>,
+) {
+    let (camera, gt) = *cam;
+    let cyan = |a: f32| Color::srgba(0.35, 0.9, 1.0, a);
+    let focused = match *focus {
+        Focus::Body(id) if Some(id) != selected.0 => Some(id),
+        _ => None,
+    };
+    let info = |id: BodyId| {
+        let b = sim.system.get(id)?;
+        let e = sim.entities.get(&id)?;
+        let r = roots.get(*e).map(|t| t.scale.x).unwrap_or(0.0);
+        let p = to_render(b.pos, origin.0);
+        let d = p.distance(gt.translation());
+        // ~8 px minimum ring on screen (fov 45 deg).
+        let per_px = 2.0 * (std::f32::consts::FRAC_PI_8).tan() * d / camera.logical_viewport_size()?.y.max(1.0);
+        let ring = (r * 1.15).max(8.0 * per_px);
+        let px = ring / per_px;
+        Some((b.name.clone(), p, ring, px))
+    };
+    let ring = |p: Vec3, r: f32, a: f32, gizmos: &mut Gizmos| {
+        gizmos.circle(Isometry3d::new(p, gt.rotation()), r, cyan(a));
+    };
+    if let Some(id) = hover.0
+        && Some(id) != selected.0
+        && let Some((_, p, r, _)) = info(id)
+    {
+        ring(p, r, 0.3, &mut gizmos);
+    }
+    let sel = selected.0.and_then(info);
+    if let Some((_, p, r, _)) = &sel {
+        ring(*p, *r, 0.8, &mut gizmos);
+    }
+    let foc = focused.and_then(info);
+    for (tag, mut text, mut node, mut vis) in &mut labels {
+        let data = if tag.0 { &sel } else { &foc };
+        match data {
+            Some((name, p, _, px)) => {
+                if let Ok(s) = camera.world_to_viewport(gt, *p) {
+                    if text.0 != *name {
+                        text.0 = name.clone();
+                    }
+                    node.left = Val::Px(s.x + px + 6.0);
+                    node.top = Val::Px(s.y - 8.0);
+                    *vis = Visibility::Inherited;
+                } else {
+                    *vis = Visibility::Hidden;
+                }
+            }
+            None => *vis = Visibility::Hidden,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn click_vs_drag() {
+        assert_eq!(classify(Vec2::ZERO, Vec2::new(2.0, 1.0)), PressKind::Click);
+        assert_eq!(classify(Vec2::ZERO, Vec2::new(4.0, 1.0)), PressKind::Drag);
+    }
+
+    #[test]
+    fn screen_pick_closest_within_radius() {
+        let c = [(BodyId(1), Vec2::new(10.0, 0.0)), (BodyId(2), Vec2::new(5.0, 0.0)), (BodyId(3), Vec2::new(100.0, 0.0))];
+        assert_eq!(pick_screen(Vec2::ZERO, &c, 12.0), Some(BodyId(2)));
+        assert_eq!(pick_screen(Vec2::new(0.0, 50.0), &c, 12.0), None);
+    }
 }

@@ -70,8 +70,13 @@ fn sorted_ids(sim: &SimState) -> Vec<BodyId> {
     ids
 }
 
-fn cycle_focus(keys: Res<ButtonInput<KeyCode>>, sim: Res<SimState>, mut focus: ResMut<Focus>) {
-    if !keys.just_pressed(KeyCode::Tab) {
+fn cycle_focus(
+    keys: Res<ButtonInput<KeyCode>>,
+    kb: Res<crate::ui::UiHasKeyboard>,
+    sim: Res<SimState>,
+    mut focus: ResMut<Focus>,
+) {
+    if kb.0 || !keys.just_pressed(KeyCode::Tab) {
         return;
     }
     let ids = sorted_ids(&sim);
