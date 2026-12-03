@@ -10,6 +10,8 @@ use bevy::{
 struct Cli {
     screenshot: Option<String>,
     frames: u32,
+    /// --demo-collision: shoot 0.35 s (real time) after the impact instead of at a frame count.
+    demo: bool,
 }
 
 pub struct CliPlugin;
@@ -141,6 +143,7 @@ impl Plugin for CliPlugin {
         if cli.screenshot.is_some() {
             app.add_systems(Update, screenshot_flow);
         }
+        cli.demo = demo;
         app.insert_resource(cli);
     }
 }
@@ -156,10 +159,21 @@ fn screenshot_flow(
     cli: Res<Cli>,
     mut flow: Local<Flow>,
     mut exit: MessageWriter<AppExit>,
+    time: Res<Time<Real>>,
+    mut collided: MessageReader<crate::sim::Collided>,
+    mut impact_at: Local<Option<f32>>,
 ) {
     flow.frame += 1;
+    if collided.read().next().is_some() && impact_at.is_none() {
+        *impact_at = Some(time.elapsed_secs());
+    }
+    let ready = if cli.demo {
+        impact_at.is_some_and(|t| time.elapsed_secs() - t >= 0.35)
+    } else {
+        flow.frame >= cli.frames
+    };
     match flow.taken_at {
-        None if flow.frame >= cli.frames => {
+        None if ready => {
             if let Some(path) = &cli.screenshot {
                 commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path.clone()));
             }

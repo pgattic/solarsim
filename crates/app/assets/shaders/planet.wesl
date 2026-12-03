@@ -307,8 +307,12 @@ fn gas(p: vec3<f32>, fp: f32, so: vec3<f32>, style: i32) -> Surf {
     if style == 5 {
         let belt = smoothstep(0.5, 0.2, t);
         col = mix(col, c1 * vec3<f32>(1.1, 0.85, 0.7), belt * 0.4);
-        let grs = exp(-spot_d * 1.6);
-        col = mix(col, vec3<f32>(0.62, 0.22, 0.1) * (0.85 + 0.3 * eddy), clamp(grs * 1.25, 0.0, 0.95) * smoothstep(1.6, 0.9, spot_d));
+        // Solid oval core (spot_d = 1 at the edge) in deep brick red, darker toward the centre,
+        // with eddy texture so it reads as a storm rather than a flat decal.
+        let core = smoothstep(1.15, 0.55, spot_d);
+        let grs_col = mix(vec3<f32>(0.62, 0.17, 0.07), vec3<f32>(0.42, 0.09, 0.04), exp(-spot_d * 2.5))
+            * (0.8 + 0.4 * eddy);
+        col = mix(col, grs_col, core * 0.95);
         // white ring around the spot
         col = mix(col, c2 * 1.1, smoothstep(0.35, 0.0, abs(spot_d - 1.35)) * 0.45);
     }

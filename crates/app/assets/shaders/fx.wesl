@@ -24,5 +24,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         a = exp(-x * x) * select(0.35, 1.0, r < params.y + 4.0 * params.z);
         a *= 1.0 - smoothstep(0.9, 1.0, r);
     }
-    return vec4<f32>(color.rgb * (a * color.a * view.exposure), 1.0);
+    // Alpha 0: the Add pipeline is premultiplied (src + dst * (1 - alpha)); alpha 1 would
+    // black out everything behind the quad instead of adding light.
+    return vec4<f32>(color.rgb * (a * color.a * view.exposure), 0.0);
 }
