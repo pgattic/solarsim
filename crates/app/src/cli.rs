@@ -18,6 +18,7 @@ impl Plugin for CliPlugin {
         let mut cli = Cli { frames: 120, ..default() };
         let mut focus_name = None;
         let mut warp = None;
+        let mut distance = None;
         let mut args = std::env::args().skip(1);
         while let Some(a) = args.next() {
             match a.as_str() {
@@ -25,6 +26,7 @@ impl Plugin for CliPlugin {
                 "--frames" => cli.frames = args.next().and_then(|v| v.parse().ok()).unwrap_or(120),
                 "--focus" => focus_name = args.next(),
                 "--warp" => warp = args.next().and_then(|v| v.parse::<f64>().ok()),
+                "--distance" => distance = args.next().and_then(|v| v.parse::<f64>().ok()),
                 other => warn!("unknown argument {other}"),
             }
         }
@@ -45,6 +47,16 @@ impl Plugin for CliPlugin {
         }
         if let Some(rate) = warp {
             app.world_mut().resource_mut::<TimeWarp>().rate = rate;
+        }
+        if let Some(d) = distance {
+            // Applied after the camera's own focus-change retarget on the first frames.
+            app.add_systems(Update, move |mut cam: ResMut<crate::camera::OrbitCam>, mut n: Local<u32>| {
+                *n += 1;
+                if *n == 3 {
+                    cam.distance_m = d;
+                    cam.target_distance_m = d;
+                }
+            });
         }
         if cli.screenshot.is_some() {
             app.add_systems(Update, screenshot_flow);

@@ -23,8 +23,16 @@ const EASE_S: f64 = 0.6;
 const INFLATION: f32 = 0.004;
 
 /// Render radius (render units) of a body: true size, but never smaller than ~a few pixels.
+#[allow(dead_code)]
 pub fn render_radius(true_radius_m: f64, dist_to_cam_units: f32) -> f32 {
     ((true_radius_m / METERS_PER_UNIT) as f32).max(INFLATION * dist_to_cam_units)
+}
+
+/// Like `render_radius`, but an inflated body never looks bigger than a quarter of the distance
+/// to its nearest neighbour (`nearest_units`), and never smaller than its true radius.
+pub fn render_radius_capped(true_radius_m: f64, dist_to_cam_units: f32, nearest_units: f32) -> f32 {
+    let truth = (true_radius_m / METERS_PER_UNIT) as f32;
+    truth.max((INFLATION * dist_to_cam_units).min(0.25 * nearest_units))
 }
 
 pub struct CoordsPlugin;
@@ -80,10 +88,18 @@ fn sync_transforms(
     mut bodies: Query<(&BodyLink, &mut Transform)>,
 ) {
     let cam_pos = camera.single().map(|t| t.translation).unwrap_or(Vec3::ZERO);
+    let positions: Vec<Vec3> = sim.system.bodies.iter().map(|b| to_render(b.pos, origin.0)).collect();
     for (link, mut tf) in &mut bodies {
-        let Some(b) = sim.system.get(link.0) else { continue };
-        let p = to_render(b.pos, origin.0);
+        let Some(i) = sim.system.bodies.iter().position(|b| b.id == link.0) else { continue };
+        let b = &sim.system.bodies[i];
+        let p = positions[i];
+        let nearest = positions
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != i)
+            .map(|(_, q)| q.distance(p))
+            .fold(f32::INFINITY, f32::min);
         tf.translation = p;
-        tf.scale = Vec3::splat(render_radius(b.radius, p.distance(cam_pos)));
+        tf.scale = Vec3::splat(render_radius_capped(b.radius, p.distance(cam_pos), nearest));
     }
 }

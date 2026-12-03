@@ -5,7 +5,7 @@ use bevy::{
     camera::Hdr,
     core_pipeline::tonemapping::Tonemapping,
     input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit},
-    post_process::bloom::Bloom,
+    post_process::bloom::{Bloom, BloomPrefilter},
     prelude::*,
 };
 use physics::BodyId;
@@ -52,7 +52,12 @@ fn spawn_camera(mut commands: Commands) {
         Camera { clear_color: ClearColorConfig::Custom(Color::BLACK), ..default() },
         Hdr,
         Tonemapping::AgX,
-        Bloom::NATURAL,
+        // Only genuinely bright pixels (the Sun) bloom; lit planets stay below the threshold.
+        Bloom {
+            intensity: 0.25,
+            prefilter: BloomPrefilter { threshold: 1.0, threshold_softness: 0.6 },
+            ..Bloom::NATURAL
+        },
         // Bevy's perspective projection is infinite reverse-Z; `far` is only nominal.
         Projection::Perspective(PerspectiveProjection { near: 1.0e-3, far: 1.0e9, ..default() }),
         Transform::default(),

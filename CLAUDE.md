@@ -23,7 +23,7 @@ Notable 0.20-isms: events are `Message` (`#[derive(Message)]`, `MessageReader/Me
 - `crates/app/src/sim.rs` — SHARED TYPES (`SimState`, `BodyLink`, `TimeWarp`, `Focus`, `Selected`, `RenderOrigin`, messages `Collided`, `BodyAdded`, `BodyRemoved`). Don't rename/remove; add fields only if your task says so.
 - `coords.rs` — floating origin. Always convert with `coords::to_render(world, origin.0)` / `coords::from_render`. `METERS_PER_UNIT = 1e6`.
 - `camera.rs`, `render/*`, `interact/*`, `ui.rs` — each task owns specific files; only touch files your task lists (plus `main.rs` plugin registration lines).
-- Shaders: `crates/app/assets/shaders/*.wgsl`.
+- Shaders: `crates/app/assets/shaders/*.wesl` (Bevy 0.20 uses WESL: `import` syntax; avoid `^` inside call args). After editing a shader, screenshot runs need `--frames 1200+` (pipeline compile is slow).
 
 ## Conventions
 - Physics frame: ecliptic = XY, +Z = north. Bevy frame: Y-up. Mapping physics (x,y,z) → render (x, z, -y).
