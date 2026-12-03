@@ -1,0 +1,8 @@
+[package]
+name = "physics"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+glam.workspace = true
+rayon.workspace = true

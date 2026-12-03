@@ -1,0 +1,5 @@
+/target
+/.reference
+/shots
+*.png
+!crates/app/assets/**/*.png

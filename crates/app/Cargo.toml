@@ -1,0 +1,17 @@
+[package]
+name = "solarsim"
+edition.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "solarsim"
+path = "src/main.rs"
+
+[features]
+# Fast iteration: dynamic linking + asset hot reload. Use `cargo run --features dev`.
+dev = ["bevy/dynamic_linking", "bevy/file_watcher"]
+
+[dependencies]
+physics = { path = "../physics" }
+bevy = { version = "0.20.1", default-features = false, features = ["3d", "ui"] }
+bevy_egui = "0.43"
