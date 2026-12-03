@@ -4,7 +4,9 @@ use bevy::{prelude::*, window::PresentMode};
 mod camera;
 mod cli;
 mod coords;
+mod interact;
 mod render;
+mod ui;
 mod sim;
 
 fn main() {
@@ -24,6 +26,6 @@ fn main() {
         .insert_resource(GlobalAmbientLight::NONE)
         // CliPlugin must come after SimPlugin (it overrides Focus / TimeWarp).
         .add_plugins((sim::SimPlugin, coords::CoordsPlugin, camera::CameraPlugin, cli::CliPlugin))
-        .add_plugins(render::RenderPlugin)
+        .add_plugins((render::RenderPlugin, interact::InteractPlugin, ui::UiPlugin))
         .run();
 }

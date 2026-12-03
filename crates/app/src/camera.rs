@@ -42,7 +42,7 @@ impl Plugin for CameraPlugin {
         })
         .init_resource::<CameraInputBlocked>()
         .add_systems(Startup, spawn_camera)
-        .add_systems(Update, (cycle_focus, retarget_distance, mouse_input, apply_camera).chain().after(SimSet::Sync));
+        .add_systems(Update, (cycle_focus, retarget_distance, mouse_input, apply_camera).chain().after(SimSet::Sync).after(crate::interact::InteractSet));
     }
 }
 
