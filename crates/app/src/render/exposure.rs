@@ -7,6 +7,8 @@ use physics::BodyKind;
 const EV_MIN: f32 = 4.0;
 const EV_MAX: f32 = 17.0;
 const TIME_CONSTANT_S: f32 = 0.5;
+/// Stops brighter than a "correct" 18%-grey exposure; space scenes read better slightly lifted.
+const EV_BIAS: f32 = 0.9;
 
 /// Current (smoothed) scene exposure, for other render modules.
 #[derive(Resource, Debug, Clone, Copy)]
@@ -44,7 +46,7 @@ fn auto_exposure(
         }
     }
     let target = if lux > 0.0 {
-        ((lux * 100.0 / 250.0).log2() as f32 - 0.3).clamp(EV_MIN, EV_MAX)
+        ((lux * 100.0 / 250.0).log2() as f32 - EV_BIAS).clamp(EV_MIN, EV_MAX)
     } else {
         EV_MAX
     };

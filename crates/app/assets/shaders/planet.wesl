@@ -16,10 +16,14 @@ struct PlanetParams {
     rot0: vec4<f32>,
     rot1: vec4<f32>,
     rot2: vec4<f32>,
+    ring: vec4<f32>,   // inner, outer (render units, TRUE), seed, enabled
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100)
 var<uniform> planet: PlanetParams;
+
+@group(constants::MATERIAL_BIND_GROUP) @binding(101)
+var<uniform> ecl: Eclipse;
 
 const PI: f32 = 3.14159265;
 
@@ -485,6 +489,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var out: FragmentOutput;
     out.color = apply_pbr_lighting(pbr_input);
 
+    // Analytic eclipses + ring shadow, evaluated on TRUE geometry (the mesh is inflated).
+    if ecl.star.w > 0.0 {
+        let fp = ecl.body.xyz + normalize(in.world_position.xyz - ecl.body.xyz) * ecl.body.w;
+        out.color = vec4<f32>(out.color.rgb * eclipse_light(fp, ecl) * ring_shadow(fp), out.color.a);
+    }
+
     // Faint city lights on the night side, scaled with the star's illuminance so they stay
     // visible but tiny at any exposure.
     if s.night > 0.0 && planet.sun.w > 0.0 {
@@ -496,4 +506,101 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
     return out;
+}
+
+// ---- Analytic eclipses (duplicated in planet/rings/atmosphere shaders; keep in sync) ----
+struct Eclipse {
+    star: vec4<f32>,                // star centre (render space), TRUE radius
+    body: vec4<f32>,                // this body's centre, TRUE radius
+    occ: array<vec4<f32>, 4>,       // occluder centres, TRUE radii
+    occ_atm: vec4<f32>,             // 1 where the occluder has an atmosphere
+    count: vec4<f32>,               // x: occluder count
+}
+
+// Fraction of the star disc (angular radius rs) covered by an occluder disc (ro) at separation d.
+fn disc_cover(rs: f32, ro: f32, d: f32) -> f32 {
+    if d >= rs + ro { return 0.0; }
+    let k = ro / rs;
+    let x = d / rs;
+    if x <= abs(1.0 - k) {
+        if k >= 1.0 { return 1.0; }
+        return k * k;
+    }
+    let a1 = acos(clamp((x * x + 1.0 - k * k) / (2.0 * x), -1.0, 1.0));
+    let a2 = acos(clamp((x * x + k * k - 1.0) / (2.0 * x * k), -1.0, 1.0));
+    let tri = 0.5 * sqrt(max((-x + 1.0 + k) * (x + 1.0 - k) * (x - 1.0 + k) * (x + 1.0 + k), 0.0));
+    return clamp((a1 + k * k * a2 - tri) / 3.14159265, 0.0, 1.0);
+}
+
+// Colour factor on direct starlight at true-geometry point `fp`.
+fn eclipse_light(fp: vec3<f32>, e: Eclipse) -> vec3<f32> {
+    var res = vec3<f32>(1.0);
+    let n = i32(e.count.x + 0.5);
+    if n == 0 { return res; }
+    let ds = e.star.xyz - fp;
+    let dist_s = length(ds);
+    let us = ds / dist_s;
+    let a_s = asin(min(e.star.w / dist_s, 1.0));
+    for (var i = 0; i < 4; i++) {
+        if i >= n { break; }
+        let o = e.occ[i];
+        let d = o.xyz - fp;
+        let dist_o = length(d);
+        if dist_o <= o.w || dist_o >= dist_s { continue; }
+        let uo = d / dist_o;
+        if dot(uo, us) <= 0.0 { continue; }
+        let a_o = asin(min(o.w / dist_o, 1.0));
+        let sep = asin(min(length(cross(us, uo)), 1.0));
+        let v = 1.0 - disc_cover(a_s, a_o, sep);
+        // Refracted red light through the occluder's atmosphere fills deep shadow.
+        let floor_c = e.occ_atm[i] * 0.02 * vec3<f32>(1.0, 0.35, 0.15);
+        res *= vec3<f32>(v) + (1.0 - v) * floor_c;
+    }
+    return res;
+}
+
+// ---- Ring shadow on the planet (profile duplicated from rings.wesl; keep in sync) ----
+fn rp_hash(n: f32) -> f32 {
+    return fract(sin(n * 127.1 + 311.7) * 43758.5453);
+}
+fn rp_noise(x: f32) -> f32 {
+    let i = floor(x);
+    let f = fract(x);
+    let s = f * f * (3.0 - 2.0 * f);
+    return mix(rp_hash(i), rp_hash(i + 1.0), s);
+}
+fn rp_band(r: f32, a: f32, b: f32, w: f32) -> f32 {
+    return smoothstep(a - w, a + w, r) * (1.0 - smoothstep(b - w, b + w, r));
+}
+fn rp_tau(r_km: f32, seed: f32) -> f32 {
+    let n = rp_noise(r_km / 40.0 + seed) * 0.5 + rp_noise(r_km / 9.0 + seed * 3.0) * 0.3
+        + rp_noise(r_km / 2.2 + seed * 7.0) * 0.2;
+    let ringlets = 0.55 + 0.9 * n;
+    let c = rp_band(r_km, 74500.0, 92000.0, 600.0) * (0.12 + 0.1 * rp_noise(r_km / 700.0 + seed));
+    let b_ramp = mix(0.55, 1.0, smoothstep(92000.0, 99000.0, r_km));
+    let b_dip = 1.0 - 0.35 * rp_band(r_km, 105000.0, 108500.0, 800.0);
+    let b = rp_band(r_km, 92000.0, 117500.0, 300.0) * 2.4 * b_ramp * b_dip;
+    let cass = rp_band(r_km, 117500.0, 122200.0, 250.0) * 0.07 * (0.5 + rp_noise(r_km / 120.0));
+    var a = rp_band(r_km, 122200.0, 136800.0, 250.0) * 0.55;
+    a *= 1.0 - rp_band(r_km, 133350.0, 133650.0, 60.0) * 0.96;
+    a *= 1.0 - rp_band(r_km, 136400.0, 136550.0, 30.0) * 0.9;
+    let fringe = rp_band(r_km, 66900.0, 74500.0, 800.0) * 0.015 + rp_band(r_km, 140100.0, 140500.0, 120.0) * 0.12;
+    return ((c + b + cass + a) * ringlets + fringe) * 1.15;
+}
+
+// Transmission of starlight from the star to true-geometry point `fp` through the ring plane.
+fn ring_shadow(fp: vec3<f32>) -> f32 {
+    if planet.ring.w < 0.5 { return 1.0; }
+    let L = normalize(ecl.star.xyz - fp);
+    let rel = fp - planet.center.xyz;
+    let q = vec3<f32>(dot(planet.rot0.xyz, rel), dot(planet.rot1.xyz, rel), dot(planet.rot2.xyz, rel));
+    let ld = vec3<f32>(dot(planet.rot0.xyz, L), dot(planet.rot1.xyz, L), dot(planet.rot2.xyz, L));
+    if abs(ld.y) < 1e-4 { return 1.0; }
+    let t = -q.y / ld.y;
+    if t <= 0.0 { return 1.0; }
+    let h = q + ld * t;
+    let r = length(h.xz);
+    if r < planet.ring.x || r > planet.ring.y { return 1.0; }
+    let tau = rp_tau(r * 1000.0, planet.ring.z);
+    return exp(-tau / max(abs(ld.y), 0.05));
 }

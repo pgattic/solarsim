@@ -7,8 +7,10 @@ use bevy::{
 };
 
 use super::UnitSphere;
+use super::eclipse::{EclipseData, EclipseSet, EclipseU};
 use super::planet::star_light;
 use crate::sim::{BodyLink, RenderOrigin, SimState};
+use physics::BodyId;
 
 const SHADER: &str = "shaders/atmosphere.wesl";
 
@@ -23,6 +25,8 @@ pub struct AtmosphereMaterial {
     /// Scattering tint (linear RGB), shell thickness as a fraction of the planet radius.
     #[uniform(0)]
     pub tint: Vec4,
+    #[uniform(1)]
+    pub eclipse: EclipseU,
 }
 
 impl Material for AtmosphereMaterial {
@@ -37,6 +41,7 @@ impl Material for AtmosphereMaterial {
 #[derive(Component)]
 pub struct AtmosphereShell {
     pub thickness: f32,
+    pub body: BodyId,
 }
 
 pub struct AtmospherePlugin;
@@ -45,7 +50,7 @@ impl Plugin for AtmospherePlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(MaterialPlugin::<AtmosphereMaterial>::default())
             .add_observer(attach_atmosphere)
-            .add_systems(PostUpdate, update_atmospheres.after(TransformSystems::Propagate));
+            .add_systems(PostUpdate, update_atmospheres.after(TransformSystems::Propagate).after(EclipseSet));
     }
 }
 
@@ -66,7 +71,7 @@ fn attach_atmosphere(
     });
     commands.entity(add.entity).with_children(|p| {
         p.spawn((
-            AtmosphereShell { thickness },
+            AtmosphereShell { thickness, body: link.0 },
             Mesh3d(sphere.0.clone()),
             MeshMaterial3d(mat),
             Transform::from_scale(Vec3::splat(1.0 + thickness)),
@@ -79,6 +84,7 @@ fn attach_atmosphere(
 fn update_atmospheres(
     sim: Res<SimState>,
     origin: Res<RenderOrigin>,
+    eclipses: Res<EclipseData>,
     shells: Query<(&AtmosphereShell, &GlobalTransform, &MeshMaterial3d<AtmosphereMaterial>)>,
     mut materials: ResMut<Assets<AtmosphereMaterial>>,
 ) {
@@ -87,5 +93,6 @@ fn update_atmospheres(
         let (scale, _, pos) = gt.to_scale_rotation_translation();
         m.geom = pos.extend(scale.x / (1.0 + shell.thickness));
         m.star = star_light(&sim, origin.0, pos).unwrap_or(Vec4::ZERO);
+        m.eclipse = eclipses.0.get(&shell.body).copied().unwrap_or_default();
     }
 }

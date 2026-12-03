@@ -5,6 +5,8 @@
 use bevy::prelude::*;
 
 pub mod atmosphere;
+pub mod eclipse;
+pub mod fx;
 pub mod exposure;
 pub mod planet;
 pub mod rings;
@@ -27,6 +29,8 @@ impl Plugin for RenderPlugin {
             meshes.add(m)
         };
         app.insert_resource(UnitSphere(mesh)).add_plugins((
+            eclipse::EclipsePlugin,
+            fx::FxPlugin,
             star::StarPlugin,
             exposure::ExposurePlugin,
             planet::PlanetPlugin,

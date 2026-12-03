@@ -27,9 +27,15 @@ fn fbm(p: vec3<f32>) -> f32 {
     return 0.5 * vnoise(p) + 0.25 * vnoise(p * 2.03 + 7.1) + 0.125 * vnoise(p * 4.1 + 3.7);
 }
 
-// Log-compress exposed radiance above 1 so the disc keeps detail instead of clipping to white.
+// Log-compress exposed radiance above 1: the disc stays far above the bloom threshold (so it
+// blazes white after tonemapping) while keeping a gradient towards the limb.
 fn soft(x: f32) -> f32 {
-    return select(1.0 + 0.10 * log(x), x, x < 1.0);
+    return select(1.0 + 0.45 * log(x), x, x < 1.0);
+}
+
+// Ridged noise: bright network of lines where vnoise crosses 0.5.
+fn ridge(p: vec3<f32>) -> f32 {
+    return 1.0 - abs(2.0 * vnoise(p) - 1.0);
 }
 
 @fragment
@@ -39,21 +45,30 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let mu = clamp(dot(n, v), 0.0, 1.0);
     let t = globals.time;
     let seed = params.y * 17.0;
+    let s = soft(params.x * view.exposure);
 
-    // Limb darkening + reddening.
-    var rgb = color.rgb * vec3(1.0, 0.82, 0.55) * 1.0 * (1.0 - 0.75 * (1.0 - mu));
-    rgb = mix(rgb, rgb * vec3(1.0, 0.62, 0.32), (1.0 - mu) * 0.8);
+    // Limb darkening: intensity falls and the colour reddens towards the limb.
+    let limb = 1.0 - 0.85 * pow(1.0 - mu, 1.3);
+    let warm = pow(1.0 - mu, 1.6);
+    var rgb = color.rgb * vec3(1.0, 1.0, 0.97);
+    rgb = mix(rgb, color.rgb * vec3(1.0, 0.52, 0.18), warm);
 
-    // Granulation (two scales, slowly evolving) and sunspots.
-    let gp = n * 55.0 + vec3(seed);
-    let gran = fbm(gp + vec3(0.0, t * 0.15, 0.0));
-    let gran2 = vnoise(n * 14.0 + vec3(seed) + vec3(t * 0.03));
-    var b = 1.0 + 0.30 * (gran - 0.44) + 0.12 * (gran2 - 0.5);
-    let sp = fbm(n * 3.2 + vec3(seed * 0.37));
-    let umbra = smoothstep(0.64, 0.70, sp);
-    let penumbra = smoothstep(0.60, 0.66, sp);
-    b *= 1.0 - 0.7 * umbra - 0.2 * penumbra * (1.0 - umbra);
+    // Granulation: bright cell interiors, darker orange intergranular lanes (two scales,
+    // slowly boiling). Applied as a colour/brightness shift so it survives tonemapping.
+    let gp = n * 90.0 + vec3(seed) + vec3(0.0, t * 0.08, 0.0);
+    let lanes = smoothstep(0.55, 0.95, 0.65 * ridge(gp) + 0.35 * ridge(gp * 2.3 + 5.0));
+    let mott = vnoise(n * 22.0 + vec3(seed) + vec3(t * 0.02));
+    rgb = mix(rgb, rgb * vec3(1.0, 0.62, 0.35), lanes * 0.55 * (0.4 + 0.6 * mu));
+    var b = 1.0 - 0.22 * lanes + 0.10 * (mott - 0.5);
 
-    let base = soft(params.x * view.exposure);
-    return vec4(rgb * base * b, 1.0);
+    // Rare, small sunspots (umbra + penumbra) confined to active latitudes.
+    let sp = fbm(n * 7.0 + vec3(seed * 0.37));
+    let lat = exp(-pow(n.y / 0.45, 2.0));
+    let q = sp + 0.10 * lat;
+    let umbra = smoothstep(0.80, 0.84, q);
+    let penumbra = smoothstep(0.745, 0.80, q);
+    b *= 1.0 - 0.75 * umbra - 0.25 * penumbra * (1.0 - umbra);
+    rgb = mix(rgb, rgb * vec3(1.0, 0.6, 0.35), penumbra * 0.6);
+
+    return vec4(rgb * s * limb * b, 1.0);
 }

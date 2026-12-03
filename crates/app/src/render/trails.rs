@@ -1,57 +1,72 @@
 //! Orbit trails drawn with gizmos. Histories are kept in f64 world coordinates with sim
 //! timestamps and converted to render space every frame (floating origin).
+//!
+//! Default frame is `RelativeToParent`: each sample also stores the body's offset from its
+//! dominant attractor, and the trail is drawn around the attractor's *current* position, so a
+//! moon traces a closed ellipse around its planet and a planet one around the Sun.
 use crate::coords::to_render;
-use crate::camera::OrbitCam;
-use crate::sim::{BodyRemoved, Focus, RenderOrigin, SimSet, SimState};
+use crate::sim::{BodyRemoved, Focus, RenderOrigin, Selected, SimSet, SimState};
 use bevy::prelude::*;
 use physics::{BodyId, DVec3, G};
 use std::collections::{HashMap, VecDeque};
 
-const MAX_POINTS: usize = 720;
-/// Minimum arc (radians) around the dominant attractor between samples (~0.8 deg).
-const MIN_ARC: f64 = 0.8 * std::f64::consts::PI / 180.0;
-const HEAD_ALPHA: f32 = 0.5;
-/// Hide trails whose whole extent is below this many minimum-body-radii (0.004 * cam distance).
-const MIN_EXTENT_RADII: f32 = 3.0;
-const INFLATION: f32 = 0.004;
+const MAX_POINTS: usize = 600;
+/// Minimum arc (radians) around the dominant attractor between samples (~1 deg).
+const MIN_ARC: f64 = std::f64::consts::PI / 180.0;
+/// Trails keep roughly this many orbital periods of history.
+const HISTORY_PERIODS: f64 = 1.05;
+const HEAD_ALPHA: f32 = 0.42;
+const HEAD_ALPHA_SELECTED: f32 = 0.85;
+/// Hide trails whose whole screen extent is below this many pixels.
+const MIN_EXTENT_PX: f32 = 6.0;
+/// Hide a trail in parent-relative mode when its orbit radius on screen is below this.
+const MIN_ORBIT_PX: f32 = 8.0;
 
 #[derive(GizmoConfigGroup, Default, Reflect)]
 pub struct TrailGizmos;
 
 #[derive(Resource, Default, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TrailFrame {
+    /// Drawn around the body's dominant attractor's current position.
     #[default]
+    RelativeToParent,
     Inertial,
     RelativeToFocus,
 }
 
+#[derive(Clone, Copy)]
+struct Sample {
+    /// Sim time, s.
+    t: f64,
+    /// World position, m.
+    abs: DVec3,
+    /// Offset from the dominant attractor at that time, m.
+    rel: DVec3,
+}
+
 #[derive(Default)]
 struct Trail {
-    /// (sim time s, world position m)
-    pts: VecDeque<(f64, DVec3)>,
-    /// Offset from the dominant attractor at the last sample, for the arc test.
-    last_rel: DVec3,
+    pts: VecDeque<Sample>,
+    attractor: Option<BodyId>,
 }
 
 impl Trail {
-    fn push(&mut self, t: f64, p: DVec3, rel: DVec3) {
+    fn push(&mut self, s: Sample) {
         if self.pts.len() >= MAX_POINTS {
             self.pts.pop_front();
         }
-        self.pts.push_back((t, p));
-        self.last_rel = rel;
+        self.pts.push_back(s);
     }
 
-    /// Position at sim time `t`, linearly interpolated; None when outside the history.
+    /// Absolute position at sim time `t`, linearly interpolated; None when outside the history.
     fn at(&self, t: f64) -> Option<DVec3> {
-        let i = self.pts.partition_point(|&(pt, _)| pt < t);
+        let i = self.pts.partition_point(|s| s.t < t);
         if i == 0 {
-            return self.pts.front().filter(|&&(pt, _)| pt == t).map(|&(_, p)| p);
+            return self.pts.front().filter(|s| s.t == t).map(|s| s.abs);
         }
-        let (t1, p1) = *self.pts.get(i)?;
-        let (t0, p0) = self.pts[i - 1];
-        let f = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 };
-        Some(p0.lerp(p1, f))
+        let (a, b) = (self.pts.get(i - 1)?, self.pts.get(i)?);
+        let f = if b.t > a.t { (t - a.t) / (b.t - a.t) } else { 0.0 };
+        Some(a.abs.lerp(b.abs, f))
     }
 }
 
@@ -59,7 +74,6 @@ impl Trail {
 struct Trails {
     map: HashMap<BodyId, Trail>,
     last_focus: Option<BodyId>,
-    last_frame: TrailFrame,
 }
 
 pub struct TrailsPlugin;
@@ -77,7 +91,7 @@ impl Plugin for TrailsPlugin {
 
 fn configure_gizmos(mut store: ResMut<GizmoConfigStore>) {
     let (cfg, _) = store.config_mut::<TrailGizmos>();
-    cfg.line.width = 1.5;
+    cfg.line.width = 1.2;
 }
 
 fn toggle_frame(
@@ -87,8 +101,9 @@ fn toggle_frame(
 ) {
     if !kb.0 && keys.just_pressed(KeyCode::KeyT) {
         *frame = match *frame {
+            TrailFrame::RelativeToParent => TrailFrame::Inertial,
             TrailFrame::Inertial => TrailFrame::RelativeToFocus,
-            TrailFrame::RelativeToFocus => TrailFrame::Inertial,
+            TrailFrame::RelativeToFocus => TrailFrame::RelativeToParent,
         };
     }
 }
@@ -110,25 +125,32 @@ fn sample(
     for BodyRemoved(id) in removed.read() {
         trails.map.remove(id);
     }
+    // Focus-relative drawing is only valid for histories recorded against one focus.
     let rel_focus = focus_body(&focus, *frame);
-    if trails.last_frame != *frame || trails.last_focus != rel_focus {
+    if trails.last_focus != rel_focus {
         trails.map.clear();
-        trails.last_frame = *frame;
         trails.last_focus = rel_focus;
     }
     let t = sim.system.time_s;
     let mut any = false;
     for b in &sim.system.bodies {
-        let attr = sim.system.dominant_attractor(b.pos, Some(b.id)).and_then(|id| sim.system.get(id));
+        // Only a heavier body counts as a parent (the Sun must not orbit Jupiter).
+        let attr = sim.system.dominant_attractor(b.pos, Some(b.id)).and_then(|id| sim.system.get(id)).filter(|a| a.mass > b.mass);
+        let attr_id = attr.map(|a| a.id);
         let rel = attr.map_or(b.pos, |a| b.pos - a.pos);
         let trail = trails.map.entry(b.id).or_default();
-        let Some(&(t_last, _)) = trail.pts.back() else {
-            trail.push(t, b.pos, rel);
+        if trail.attractor != attr_id {
+            trail.pts.clear();
+            trail.attractor = attr_id;
+        }
+        let sample = Sample { t, abs: b.pos, rel };
+        let Some(&last) = trail.pts.back() else {
+            trail.push(sample);
             any = true;
             continue;
         };
-        let arc = if trail.last_rel.length_squared() > 0.0 && rel.length_squared() > 0.0 {
-            trail.last_rel.angle_between(rel)
+        let arc = if last.rel.length_squared() > 0.0 && rel.length_squared() > 0.0 {
+            last.rel.angle_between(rel)
         } else {
             0.0
         };
@@ -136,21 +158,29 @@ fn sample(
             let r = rel.length().max(1.0);
             std::f64::consts::TAU * (r * r * r / (G * (a.mass + b.mass))).sqrt()
         });
-        if arc >= MIN_ARC || (t - t_last) >= period / 400.0 {
-            trail.push(t, b.pos, rel);
+        if arc >= MIN_ARC || (t - last.t) >= period / 360.0 {
+            trail.push(sample);
             any = true;
         }
+        // Keep about one orbit of history so the ellipse closes without smearing.
+        while let Some(front) = trail.pts.front() {
+            if t - front.t > period * HISTORY_PERIODS && trail.pts.len() > 8 {
+                trail.pts.pop_front();
+            } else {
+                break;
+            }
+        }
     }
-    // In relative mode the focus body is sampled whenever anything is, so it can be
+    // In focus-relative mode the focus body is sampled whenever anything is, so it can be
     // interpolated at every other body's timestamp.
     if any
         && let Some(fid) = rel_focus
         && let Some(fb) = sim.system.get(fid)
         && let Some(trail) = trails.map.get_mut(&fid)
-        && trail.pts.back().is_none_or(|&(lt, _)| lt < t)
+        && let Some(&last) = trail.pts.back()
+        && last.t < t
     {
-        let rel = trail.last_rel;
-        trail.push(t, fb.pos, rel);
+        trail.push(Sample { t, abs: fb.pos, rel: last.rel });
     }
 }
 
@@ -160,43 +190,62 @@ fn body_colour(sim: &SimState, id: BodyId) -> Vec3 {
         return Vec3::new(1.0, 0.95, 0.85);
     }
     let c = b.visual.palette.first().map_or(Vec3::splat(0.7), |c| Vec3::from(*c));
-    // Keep trails readable against black: normalise brightness and desaturate slightly.
+    // Keep trails readable against black: normalise brightness, keep most of the hue.
     let m = c.max_element().max(1e-3);
-    (c / m * 0.9).lerp(Vec3::ONE, 0.25)
+    (c / m * 0.95).lerp(Vec3::ONE, 0.12)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw(
     sim: Res<SimState>,
     focus: Res<Focus>,
+    selected: Res<Selected>,
     frame: Res<TrailFrame>,
     origin: Res<RenderOrigin>,
-    cam: Res<OrbitCam>,
+    cam_tf: Single<&Transform, With<Camera3d>>,
+    window: Single<&Window>,
     trails: Res<Trails>,
     mut gizmos: Gizmos<TrailGizmos>,
 ) {
     let rel_focus = focus_body(&focus, *frame);
     let focus_now = rel_focus.and_then(|id| sim.system.get(id)).map(|b| (b.id, b.pos));
     let focus_trail = rel_focus.and_then(|id| trails.map.get(&id));
-    let cam_units = (cam.distance_m / crate::coords::METERS_PER_UNIT) as f32;
-    let min_extent = MIN_EXTENT_RADII * INFLATION * cam_units;
+    let focused = match *focus {
+        Focus::Body(id) => Some(id),
+        Focus::Free(_) => None,
+    };
+    // World units per screen pixel at distance d (fov 45 degrees).
+    let px_k = 2.0 * (std::f32::consts::FRAC_PI_8).tan() / window.height().max(1.0);
     let mut pts: Vec<Vec3> = Vec::with_capacity(MAX_POINTS + 1);
     for b in &sim.system.bodies {
         let Some(trail) = trails.map.get(&b.id) else { continue };
         pts.clear();
-        match (focus_now, focus_trail) {
-            (Some((fid, fpos)), Some(ft)) => {
+        let mut orbit_r = 0.0f32;
+        match (focus_now, focus_trail, *frame) {
+            (Some((fid, fpos)), Some(ft), _) => {
                 if fid == b.id {
                     continue;
                 }
-                for &(t, p) in &trail.pts {
-                    if let Some(fp) = ft.at(t) {
-                        pts.push(to_render(p - fp + fpos, origin.0));
+                for s in &trail.pts {
+                    if let Some(fp) = ft.at(s.t) {
+                        pts.push(to_render(s.abs - fp + fpos, origin.0));
                     }
                 }
                 pts.push(to_render(b.pos, origin.0));
             }
+            (_, _, TrailFrame::RelativeToParent) => {
+                let attr = trail.attractor.and_then(|id| sim.system.get(id));
+                let base = attr.map_or(DVec3::ZERO, |a| a.pos);
+                let mut max_rel = 0.0f64;
+                pts.extend(trail.pts.iter().map(|s| {
+                    max_rel = max_rel.max(s.rel.length());
+                    to_render(base + s.rel, origin.0)
+                }));
+                pts.push(to_render(b.pos, origin.0));
+                orbit_r = (max_rel / crate::coords::METERS_PER_UNIT) as f32;
+            }
             _ => {
-                pts.extend(trail.pts.iter().map(|&(_, p)| to_render(p, origin.0)));
+                pts.extend(trail.pts.iter().map(|s| to_render(s.abs, origin.0)));
                 pts.push(to_render(b.pos, origin.0));
             }
         }
@@ -208,14 +257,21 @@ fn draw(
             lo = lo.min(*p);
             hi = hi.max(*p);
         }
-        if (hi - lo).length() < min_extent {
+        let head = *pts.last().unwrap_or(&Vec3::ZERO);
+        let per_px = px_k * head.distance(cam_tf.translation).max(1e-6);
+        if (hi - lo).length() < MIN_EXTENT_PX * per_px {
+            continue;
+        }
+        if *frame == TrailFrame::RelativeToParent && (trail.attractor.is_none() || orbit_r < MIN_ORBIT_PX * per_px) {
             continue;
         }
         let c = body_colour(&sim, b.id);
+        let hot = selected.0 == Some(b.id) || focused == Some(b.id);
+        let a0 = if hot { HEAD_ALPHA_SELECTED } else { HEAD_ALPHA };
         let n = pts.len() as f32 - 1.0;
         gizmos.linestrip_gradient(pts.iter().enumerate().map(|(i, p)| {
             let f = i as f32 / n;
-            (*p, LinearRgba::new(c.x, c.y, c.z, HEAD_ALPHA * f * f.sqrt()))
+            (*p, LinearRgba::new(c.x, c.y, c.z, a0 * f.powf(1.6)))
         }));
     }
 }

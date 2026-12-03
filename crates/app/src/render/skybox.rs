@@ -11,7 +11,7 @@ use bevy::{
 };
 
 const FACE_SIZE: usize = 1024;
-const STAR_COUNT: usize = 8000;
+const STAR_COUNT: usize = 11000;
 /// Overall brightness scale (see `update_brightness`).
 const SKY_K: f32 = 4.0;
 
@@ -135,12 +135,13 @@ fn milky_way(d: Vec3) -> Vec3 {
     let warp = (fbm(d * 2.5, 3) - 0.5) * 0.12;
     let bw = b + warp;
     let wide = wide * 0.5 + (-(bw / 0.2).powi(2)).exp() * 0.5;
-    let clouds = fbm(d * 7.0 + Vec3::splat(3.0), 5);
+    let clouds = ((fbm(d * 7.0 + Vec3::splat(3.0), 5) - 0.5) * 1.9 + 0.5).clamp(0.05, 1.3);
+    let big = 0.7 + 0.6 * fbm(d * 2.2 + Vec3::splat(5.0), 3);
     let grain = 0.6 + 0.8 * fbm(d * 60.0, 3);
     // Dust lanes: dark ridges close to the plane.
     let ridge = 1.0 - (fbm(d * 9.0 + Vec3::splat(11.0), 4) * 2.0 - 1.0).abs();
-    let lane = (-(bw / 0.05).powi(2)).exp() * ridge.powi(3) * 0.85;
-    let dens = (wide * 0.55 + core * 0.9) * bulge * (0.45 + 1.1 * clouds) * grain * (1.0 - lane);
+    let lane = (-(bw / 0.07).powi(2)).exp() * ridge.powi(3) * 0.95;
+    let dens = (wide * 0.55 + core * 0.9) * bulge * (0.3 + 1.2 * clouds) * big * grain * (1.0 - lane);
     let warm = Vec3::new(1.0, 0.86, 0.68);
     let cool = Vec3::new(0.75, 0.85, 1.0);
     let col = cool.lerp(warm, (bulge * 0.8 + core * 0.3).clamp(0.0, 1.0));
@@ -179,8 +180,8 @@ fn make_stars() -> Vec<Star> {
         let white = Vec3::new(1.0, 0.97, 0.92);
         let orange = Vec3::new(1.0, 0.62, 0.36);
         let colour = if t < 0.5 { blue.lerp(white, t * 2.0) } else { white.lerp(orange, (t - 0.5) * 2.0) };
-        let peak = 1.6 * flux.powf(0.62);
-        let sigma = 0.55 + 0.55 * (peak / 1.6).clamp(0.0, 1.0).powf(0.7);
+        let peak = 1.9 * flux.powf(0.62);
+        let sigma = 0.5 + 0.4 * (peak / 1.9).clamp(0.0, 1.0).powf(0.7);
         stars.push(Star { dir, colour, peak, sigma });
     }
     stars

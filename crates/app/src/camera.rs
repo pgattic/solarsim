@@ -4,6 +4,7 @@ use crate::sim::{Focus, RenderOrigin, SimSet, SimState};
 use bevy::{
     camera::Hdr,
     core_pipeline::tonemapping::Tonemapping,
+    render::view::{ColorGrading, ColorGradingGlobal, ColorGradingSection},
     input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit},
     post_process::bloom::{Bloom, BloomPrefilter},
     prelude::*,
@@ -11,7 +12,9 @@ use bevy::{
 use physics::BodyId;
 
 const MAX_DIST_M: f64 = 1.0e13;
-const ZOOM_PER_NOTCH: f64 = 1.15;
+const ZOOM_PER_NOTCH: f64 = 1.2;
+/// Orbit-drag inertia: angular velocity decay rate (1/s).
+const SPIN_DECAY: f32 = 5.0;
 const EASE_RATE: f64 = 6.0;
 
 /// Orbit state. The camera always looks at the render-space origin.
@@ -23,6 +26,9 @@ pub struct OrbitCam {
     pub distance_m: f64,
     /// Distance being eased towards, metres.
     pub target_distance_m: f64,
+    /// Angular velocity left over from an orbit drag (rad/s), for gentle inertia.
+    pub yaw_vel: f32,
+    pub pitch_vel: f32,
 }
 
 /// Set to true (e.g. by egui) to make the camera ignore mouse input.
@@ -39,6 +45,8 @@ impl Plugin for CameraPlugin {
             pitch: 0.4,
             distance_m: 5.0e7,
             target_distance_m: 5.0e7,
+            yaw_vel: 0.0,
+            pitch_vel: 0.0,
         })
         .init_resource::<CameraInputBlocked>()
         .add_systems(Startup, spawn_camera)
@@ -51,10 +59,15 @@ fn spawn_camera(mut commands: Commands) {
         Camera3d::default(),
         Camera { clear_color: ClearColorConfig::Custom(Color::BLACK), ..default() },
         Hdr,
-        Tonemapping::AgX,
+        Tonemapping::TonyMcMapface,
+        ColorGrading {
+            global: ColorGradingGlobal { post_saturation: 1.15, ..default() },
+            highlights: ColorGradingSection { saturation: 1.05, ..default() },
+            ..default()
+        },
         // Only genuinely bright pixels (the Sun) bloom; lit planets stay below the threshold.
         Bloom {
-            intensity: 0.25,
+            intensity: 0.3,
             prefilter: BloomPrefilter { threshold: 1.0, threshold_softness: 0.6 },
             ..Bloom::NATURAL
         },
@@ -115,6 +128,7 @@ fn retarget_distance(
 #[allow(clippy::too_many_arguments)]
 fn mouse_input(
     blocked: Res<CameraInputBlocked>,
+    time: Res<Time<Real>>,
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     motion: Res<AccumulatedMouseMotion>,
@@ -127,17 +141,35 @@ fn mouse_input(
     mut focus: ResMut<Focus>,
 ) {
     if blocked.0 {
+        cam.yaw_vel = 0.0;
+        cam.pitch_vel = 0.0;
         return;
     }
     let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
     let pan = buttons.pressed(MouseButton::Middle) || (shift && buttons.pressed(MouseButton::Left));
     let orbit = !pan && (buttons.pressed(MouseButton::Right) || buttons.pressed(MouseButton::Left));
     let d = motion.delta;
-    if orbit && d != Vec2::ZERO {
-        cam.yaw -= d.x * 0.005;
-        let lim = 89f32.to_radians();
-        cam.pitch = (cam.pitch + d.y * 0.005).clamp(-lim, lim);
-    } else if pan && d != Vec2::ZERO {
+    let dt = time.delta_secs().max(1e-4);
+    let lim = 89f32.to_radians();
+    if orbit {
+        let (dy, dp) = (-d.x * 0.005, d.y * 0.005);
+        cam.yaw += dy;
+        cam.pitch = (cam.pitch + dp).clamp(-lim, lim);
+        // Track drag velocity (smoothed) so releasing the button keeps spinning gently.
+        cam.yaw_vel += (dy / dt - cam.yaw_vel) * 0.4;
+        cam.pitch_vel += (dp / dt - cam.pitch_vel) * 0.4;
+    } else {
+        cam.yaw += cam.yaw_vel * dt;
+        cam.pitch = (cam.pitch + cam.pitch_vel * dt).clamp(-lim, lim);
+        let decay = (-SPIN_DECAY * dt).exp();
+        cam.yaw_vel *= decay;
+        cam.pitch_vel *= decay;
+        if cam.yaw_vel.abs() < 1e-3 && cam.pitch_vel.abs() < 1e-3 {
+            cam.yaw_vel = 0.0;
+            cam.pitch_vel = 0.0;
+        }
+    }
+    if pan && d != Vec2::ZERO {
         // Approximate world units per pixel at the focus distance (fov 45 degrees).
         let dist_units = (cam.distance_m / METERS_PER_UNIT) as f32;
         let k = 2.0 * (std::f32::consts::FRAC_PI_8).tan() * dist_units / window.height().max(1.0);

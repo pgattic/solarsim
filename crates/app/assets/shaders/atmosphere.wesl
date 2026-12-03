@@ -13,6 +13,9 @@ struct AtmosphereParams {
 @group(constants::MATERIAL_BIND_GROUP) @binding(0)
 var<uniform> atm: AtmosphereParams;
 
+@group(constants::MATERIAL_BIND_GROUP) @binding(1)
+var<uniform> ecl: Eclipse;
+
 const PI: f32 = 3.14159265;
 
 // Distances along a ray to a sphere of radius r at the origin; (near, far) or (-1,-1) on miss.
@@ -64,6 +67,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
     let ds = (t1 - t0) / f32(steps);
     var od = 0.0;            // view optical depth (density-integrated)
     var sum = vec3<f32>(0.0);
+    let tr = ecl.body.w;
     for (var i = 0; i < steps; i++) {
         let t = t0 + (f32(i) + 0.5) * ds;
         let p = cam + rd * t;
@@ -83,9 +87,61 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
                 lod += exp(-max(length(q) - 1.0, 0.0) / H) * lds;
             }
             let trans = exp(-beta_e * (od + lod));
-            sum += trans * dens * ds * (beta_r * phase_r + beta_m * phase_m);
+            let ef = eclipse_light(atm.geom.xyz + p * tr, ecl);
+            sum += ef * trans * dens * ds * (beta_r * phase_r + beta_m * phase_m);
         }
     }
     let color = sum * atm.star.w * view.exposure;
     return vec4<f32>(color, 0.0);
+}
+
+// ---- Analytic eclipses (duplicated in planet/rings/atmosphere shaders; keep in sync) ----
+struct Eclipse {
+    star: vec4<f32>,                // star centre (render space), TRUE radius
+    body: vec4<f32>,                // this body's centre, TRUE radius
+    occ: array<vec4<f32>, 4>,       // occluder centres, TRUE radii
+    occ_atm: vec4<f32>,             // 1 where the occluder has an atmosphere
+    count: vec4<f32>,               // x: occluder count
+}
+
+// Fraction of the star disc (angular radius rs) covered by an occluder disc (ro) at separation d.
+fn disc_cover(rs: f32, ro: f32, d: f32) -> f32 {
+    if d >= rs + ro { return 0.0; }
+    let k = ro / rs;
+    let x = d / rs;
+    if x <= abs(1.0 - k) {
+        if k >= 1.0 { return 1.0; }
+        return k * k;
+    }
+    let a1 = acos(clamp((x * x + 1.0 - k * k) / (2.0 * x), -1.0, 1.0));
+    let a2 = acos(clamp((x * x + k * k - 1.0) / (2.0 * x * k), -1.0, 1.0));
+    let tri = 0.5 * sqrt(max((-x + 1.0 + k) * (x + 1.0 - k) * (x - 1.0 + k) * (x + 1.0 + k), 0.0));
+    return clamp((a1 + k * k * a2 - tri) / 3.14159265, 0.0, 1.0);
+}
+
+// Colour factor on direct starlight at true-geometry point `fp`.
+fn eclipse_light(fp: vec3<f32>, e: Eclipse) -> vec3<f32> {
+    var res = vec3<f32>(1.0);
+    let n = i32(e.count.x + 0.5);
+    if n == 0 { return res; }
+    let ds = e.star.xyz - fp;
+    let dist_s = length(ds);
+    let us = ds / dist_s;
+    let a_s = asin(min(e.star.w / dist_s, 1.0));
+    for (var i = 0; i < 4; i++) {
+        if i >= n { break; }
+        let o = e.occ[i];
+        let d = o.xyz - fp;
+        let dist_o = length(d);
+        if dist_o <= o.w || dist_o >= dist_s { continue; }
+        let uo = d / dist_o;
+        if dot(uo, us) <= 0.0 { continue; }
+        let a_o = asin(min(o.w / dist_o, 1.0));
+        let sep = asin(min(length(cross(us, uo)), 1.0));
+        let v = 1.0 - disc_cover(a_s, a_o, sep);
+        // Refracted red light through the occluder's atmosphere fills deep shadow.
+        let floor_c = e.occ_atm[i] * 0.02 * vec3<f32>(1.0, 0.35, 0.15);
+        res *= vec3<f32>(v) + (1.0 - v) * floor_c;
+    }
+    return res;
 }

@@ -77,7 +77,7 @@ impl Plugin for SelectPlugin {
             .add_systems(Startup, spawn_labels)
             .add_systems(
                 Update,
-                (interact, keys, highlight)
+                (interact, keys, highlight, ambient_labels)
                     .chain()
                     .in_set(InteractSet)
                     .after(SimSet::Sync),
@@ -375,6 +375,128 @@ fn highlight(
             None => *vis = Visibility::Hidden,
         }
     }
+}
+
+/// Bodies at least this massive (kg) get an ambient label (Pluto and up, plus every star).
+const LABEL_MIN_MASS: f64 = 1.0e22;
+/// Ambient labels only appear while the body is this small on screen (px radius).
+const LABEL_MAX_BODY_PX: f32 = 6.0;
+const LABEL_ALPHA: f32 = 0.6;
+const LABEL_FADE_PER_S: f32 = 6.0;
+const LABEL_FONT_PX: f32 = 12.0;
+
+/// Ambient name label for a major body.
+#[derive(Component)]
+struct BodyLabel(BodyId);
+
+/// Subtle names for major bodies that are tiny on screen. Overlapping labels fade out, the
+/// more massive body winning; selected/focused bodies keep their cyan label instead.
+#[allow(clippy::too_many_arguments)]
+fn ambient_labels(
+    mut commands: Commands,
+    time: Res<Time<Real>>,
+    sim: Res<SimState>,
+    origin: Res<RenderOrigin>,
+    selected: Res<Selected>,
+    focus: Res<Focus>,
+    roots: Query<&Transform, With<BodyLink>>,
+    cam: Single<(&Camera, &GlobalTransform), With<Camera3d>>,
+    mut labels: Query<(Entity, &BodyLabel, &mut Text, &mut Node, &mut TextColor, &mut Visibility)>,
+    mut alphas: Local<std::collections::HashMap<BodyId, f32>>,
+) {
+    let (camera, gt) = *cam;
+    let Some(size) = camera.logical_viewport_size() else { return };
+    let k = 2.0 * (std::f32::consts::FRAC_PI_8).tan() / size.y.max(1.0);
+    let hot = |id: BodyId| selected.0 == Some(id) || *focus == Focus::Body(id);
+
+    // Candidates: (mass, id, screen pos, body px radius).
+    let mut cands: Vec<(f64, BodyId, Vec2, f32)> = Vec::new();
+    for b in &sim.system.bodies {
+        if (!b.is_star() && b.mass < LABEL_MIN_MASS) || hot(b.id) {
+            continue;
+        }
+        let Some(e) = sim.entities.get(&b.id) else { continue };
+        let r = roots.get(*e).map(|t| t.scale.x).unwrap_or(0.0);
+        let p = to_render(b.pos, origin.0);
+        let per_px = k * p.distance(gt.translation()).max(1e-6);
+        let px = r / per_px;
+        if px > LABEL_MAX_BODY_PX {
+            continue;
+        }
+        if let Ok(s) = camera.world_to_viewport(gt, p)
+            && s.x > -50.0
+            && s.y > -50.0
+            && s.x < size.x + 50.0
+            && s.y < size.y + 50.0
+        {
+            cands.push((b.mass, b.id, s, px.max(1.5)));
+        }
+    }
+    cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    // Rectangles already claimed: the cyan labels' bodies first, then by descending mass.
+    let rect = |s: Vec2, px: f32, name: &str| {
+        let w = name.chars().count() as f32 * LABEL_FONT_PX * 0.58;
+        Rect::new(s.x + px + 4.0, s.y - LABEL_FONT_PX * 0.6, s.x + px + 4.0 + w, s.y + LABEL_FONT_PX * 0.6)
+    };
+    let mut taken: Vec<Rect> = Vec::new();
+    for id in [selected.0, if let Focus::Body(f) = *focus { Some(f) } else { None }].into_iter().flatten() {
+        if let Some(b) = sim.system.get(id)
+            && let Ok(s) = camera.world_to_viewport(gt, to_render(b.pos, origin.0))
+        {
+            taken.push(Rect::new(s.x - 12.0, s.y - 10.0, s.x + 12.0 + b.name.chars().count() as f32 * 9.0, s.y + 10.0));
+        }
+    }
+    let mut want: std::collections::HashMap<BodyId, (Vec2, f32)> = std::collections::HashMap::new();
+    for (_, id, s, px) in &cands {
+        let Some(b) = sim.system.get(*id) else { continue };
+        let r = rect(*s, *px, &b.name);
+        if taken.iter().any(|t| !t.intersect(r).is_empty()) {
+            continue;
+        }
+        taken.push(r.inflate(2.0));
+        want.insert(*id, (*s, *px));
+    }
+
+    let dt = time.delta_secs();
+    let mut seen = std::collections::HashSet::new();
+    for (e, tag, mut text, mut node, mut color, mut vis) in &mut labels {
+        let Some(b) = sim.system.get(tag.0) else {
+            commands.entity(e).despawn();
+            continue;
+        };
+        seen.insert(tag.0);
+        let a = alphas.entry(tag.0).or_insert(0.0);
+        let target = if want.contains_key(&tag.0) { LABEL_ALPHA } else { 0.0 };
+        *a += (target - *a) * (1.0 - (-LABEL_FADE_PER_S * dt).exp());
+        if let Some((s, px)) = want.get(&tag.0) {
+            node.left = Val::Px(s.x + px + 4.0);
+            node.top = Val::Px(s.y - LABEL_FONT_PX * 0.6);
+            if text.0 != b.name {
+                text.0 = b.name.clone();
+            }
+        }
+        if *a < 0.01 {
+            *vis = Visibility::Hidden;
+        } else {
+            *vis = Visibility::Inherited;
+            color.0 = Color::srgba(0.82, 0.84, 0.88, *a);
+        }
+    }
+    for (_, id, _, _) in &cands {
+        if !seen.contains(id) && want.contains_key(id) {
+            commands.spawn((
+                BodyLabel(*id),
+                Text::new(""),
+                TextFont { font_size: FontSize::Px(LABEL_FONT_PX), ..default() },
+                TextColor(Color::srgba(0.82, 0.84, 0.88, 0.0)),
+                Node { position_type: PositionType::Absolute, ..default() },
+                Visibility::Hidden,
+                Pickable::IGNORE,
+            ));
+        }
+    }
+    alphas.retain(|id, _| sim.system.get(*id).is_some());
 }
 
 #[cfg(test)]

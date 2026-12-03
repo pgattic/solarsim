@@ -1,5 +1,6 @@
 //! Planetary rings: a flat annulus child (local XZ plane, radii in true body radii; the root's
 //! uniform scale inflates it together with the planet) with a custom translucent material.
+use super::eclipse::{EclipseData, EclipseSet, EclipseU};
 use super::star::LUMENS_PER_WATT;
 use crate::coords::{METERS_PER_UNIT, to_render};
 use crate::sim::{BodyLink, RenderOrigin, SimState};
@@ -21,7 +22,7 @@ impl Plugin for RingsPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(MaterialPlugin::<RingMaterial>::default())
             .add_observer(attach_rings)
-            .add_systems(PostUpdate, update_rings.after(TransformSystems::Propagate));
+            .add_systems(PostUpdate, update_rings.after(TransformSystems::Propagate).after(EclipseSet));
     }
 }
 
@@ -37,6 +38,8 @@ pub struct RingMaterial {
     params: Vec4,
     #[uniform(3)]
     tint: Vec4,
+    #[uniform(4)]
+    eclipse: EclipseU,
 }
 
 impl Material for RingMaterial {
@@ -107,6 +110,7 @@ fn attach_rings(
         local_from_world: Mat4::IDENTITY,
         params: Vec4::new(inner as f32, outer as f32, (body.color_seed % 97) as f32, 0.0),
         tint: Vec4::new(0.92, 0.82, 0.66, 1.0),
+        eclipse: EclipseU::default(),
     });
     let mesh = meshes.add(annulus(inner as f32 / r, outer as f32 / r));
     commands.entity(on.entity).with_children(|p| {
@@ -124,6 +128,7 @@ fn update_rings(
     sim: Res<SimState>,
     origin: Res<RenderOrigin>,
     mut materials: ResMut<Assets<RingMaterial>>,
+    eclipses: Res<EclipseData>,
     rings: Query<(&RingVisual, &GlobalTransform)>,
 ) {
     for (ring, gt) in &rings {
@@ -143,6 +148,7 @@ fn update_rings(
             .max_by(|a, b| a.0.total_cmp(&b.0));
         let Some(mut mat) = materials.get_mut(&ring.material) else { continue };
         mat.local_from_world = gt.to_matrix().inverse();
+        mat.eclipse = eclipses.0.get(&ring.body).copied().unwrap_or_default();
         if let Some((_, pos, lum)) = best {
             let flux = lum * LUMENS_PER_WATT / (METERS_PER_UNIT * METERS_PER_UNIT);
             mat.star = to_render(pos, origin.0).extend(flux as f32);

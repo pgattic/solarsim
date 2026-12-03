@@ -1,5 +1,6 @@
 //! Command-line flags: `--screenshot <path> --frames N --focus <BodyName> --warp <rate>`.
-use crate::sim::{Focus, SimState, TimeWarp};
+use crate::sim::{BodyAdded, Focus, SimState, TimeWarp};
+use physics::DVec3;
 use bevy::{
     prelude::*,
     render::view::screenshot::{Screenshot, save_to_disk},
@@ -19,6 +20,9 @@ impl Plugin for CliPlugin {
         let mut focus_name = None;
         let mut warp = None;
         let mut distance = None;
+        let mut start_time = None;
+        let mut demo = false;
+        let mut sunside = None;
         let mut args = std::env::args().skip(1);
         while let Some(a) = args.next() {
             match a.as_str() {
@@ -27,6 +31,9 @@ impl Plugin for CliPlugin {
                 "--focus" => focus_name = args.next(),
                 "--warp" => warp = args.next().and_then(|v| v.parse::<f64>().ok()),
                 "--distance" => distance = args.next().and_then(|v| v.parse::<f64>().ok()),
+                "--time" => start_time = args.next().and_then(|v| v.parse::<f64>().ok()),
+                "--demo-collision" => demo = true,
+                "--sunside" => sunside = args.next().and_then(|v| v.parse::<f32>().ok()),
                 other => warn!("unknown argument {other}"),
             }
         }
@@ -57,6 +64,79 @@ impl Plugin for CliPlugin {
                     cam.target_distance_m = d;
                 }
             });
+        }
+        // Debug aid: pre-step the simulation by `--time` seconds before the first frame.
+        if let Some(total) = start_time {
+            let mut sim = app.world_mut().resource_mut::<SimState>();
+            let mut left = total;
+            while left > 0.0 {
+                let dt = left.min(600.0);
+                sim.system.step(dt);
+                left -= dt;
+            }
+        }
+        if demo {
+            app.world_mut().resource_mut::<TimeWarp>().rate = 1.0;
+            let earth = app
+                .world()
+                .resource::<SimState>()
+                .system
+                .bodies
+                .iter()
+                .find(|b| b.name == "Earth")
+                .map(|b| b.id);
+            if let Some(id) = earth {
+                *app.world_mut().resource_mut::<Focus>() = Focus::Body(id);
+            }
+            let spawn_at = cli.frames.saturating_sub(60);
+            app.add_systems(Update, move |mut sim: ResMut<SimState>, mut added: MessageWriter<BodyAdded>, mut n: Local<u32>| {
+                *n += 1;
+                if *n != spawn_at.max(2) {
+                    return;
+                }
+                let Some(earth) = sim.system.bodies.iter().find(|b| b.name == "Earth").cloned() else { return };
+                // Head-on at 15 km/s, first contact about one second later.
+                let dir = DVec3::new(0.6, 0.8, 0.0);
+                let speed = 15.0e3;
+                let gap = earth.radius + 1.7374e6 + speed * 1.0;
+                let mut b = physics::Body::new(
+                    "Impactor",
+                    physics::BodyKind::Rocky,
+                    7.342e22,
+                    1.7374e6,
+                    earth.pos + dir * gap,
+                    earth.vel - dir * speed,
+                );
+                b.color_seed = 7;
+                let id = sim.system.add(b);
+                added.write(BodyAdded(id));
+            });
+        }
+        // Debug aid: put the camera on the Sun side of the focus body (`--sunside <yaw offset deg>`).
+        if let Some(off) = sunside {
+            app.add_systems(
+                Update,
+                move |mut cam: ResMut<crate::camera::OrbitCam>,
+                      sim: Res<SimState>,
+                      focus: Res<Focus>,
+                      mut n: Local<u32>| {
+                    *n += 1;
+                    if *n != 4 {
+                        return;
+                    }
+                    let Focus::Body(id) = *focus else { return };
+                    let (Some(f), Some(s)) = (
+                        sim.system.get(id),
+                        sim.system.bodies.iter().find(|b| b.is_star()),
+                    ) else {
+                        return;
+                    };
+                    let d = (s.pos - f.pos).normalize();
+                    let r = Vec3::new(d.x as f32, d.z as f32, -d.y as f32);
+                    cam.yaw = r.x.atan2(r.z) + off.to_radians();
+                    cam.pitch = r.y.asin();
+                },
+            );
         }
         if cli.screenshot.is_some() {
             app.add_systems(Update, screenshot_flow);

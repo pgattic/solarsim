@@ -9,8 +9,10 @@ use bevy::{
 use physics::BodyKind;
 
 use super::UnitSphere;
+use super::eclipse::{EclipseData, EclipseSet, EclipseU};
 use crate::coords::{METERS_PER_UNIT, to_render};
 use crate::sim::{BodyLink, RenderOrigin, SimSet, SimState};
+use physics::BodyId;
 
 const SHADER: &str = "shaders/planet.wesl";
 
@@ -43,6 +45,11 @@ pub struct PlanetExt {
     pub rot1: Vec4,
     #[uniform(100)]
     pub rot2: Vec4,
+    /// Ring inner / outer radius (render units, true), seed, enabled.
+    #[uniform(100)]
+    pub ring: Vec4,
+    #[uniform(101)]
+    pub eclipse: EclipseU,
 }
 
 impl MaterialExtension for PlanetExt {
@@ -53,7 +60,7 @@ impl MaterialExtension for PlanetExt {
 
 /// Marks the child entity that carries the planet surface mesh.
 #[derive(Component)]
-pub struct PlanetSurface;
+pub struct PlanetSurface(pub BodyId);
 
 pub struct PlanetPlugin;
 
@@ -62,7 +69,7 @@ impl Plugin for PlanetPlugin {
         app.add_plugins(MaterialPlugin::<PlanetMaterial>::default())
             .add_observer(attach_planet)
             .add_systems(Update, spin_bodies.after(SimSet::Sync))
-            .add_systems(PostUpdate, update_planet_uniforms.after(TransformSystems::Propagate));
+            .add_systems(PostUpdate, update_planet_uniforms.after(TransformSystems::Propagate).after(EclipseSet));
     }
 }
 
@@ -162,11 +169,15 @@ fn attach_planet(
             c1: v4(pal[1]),
             c2: v4(pal[2]),
             info: Vec4::new(kind, seed, style_id(&body.name), 0.0),
+            ring: body.visual.rings.map_or(Vec4::ZERO, |(i, o)| {
+                let u = METERS_PER_UNIT as f32;
+                Vec4::new(i as f32 / u, o as f32 / u, (body.color_seed % 97) as f32, 1.0)
+            }),
             ..default()
         },
     });
     commands.entity(add.entity).with_children(|p| {
-        p.spawn((PlanetSurface, Mesh3d(sphere.0.clone()), MeshMaterial3d(mat), Transform::default()));
+        p.spawn((PlanetSurface(link.0), Mesh3d(sphere.0.clone()), MeshMaterial3d(mat), Transform::default()));
     });
 }
 
@@ -185,15 +196,17 @@ fn spin_bodies(sim: Res<SimState>, mut bodies: Query<(&BodyLink, &mut Transform)
 fn update_planet_uniforms(
     sim: Res<SimState>,
     origin: Res<RenderOrigin>,
-    surfaces: Query<(&GlobalTransform, &MeshMaterial3d<PlanetMaterial>), With<PlanetSurface>>,
+    eclipses: Res<EclipseData>,
+    surfaces: Query<(&PlanetSurface, &GlobalTransform, &MeshMaterial3d<PlanetMaterial>)>,
     mut materials: ResMut<Assets<PlanetMaterial>>,
 ) {
-    for (gt, handle) in &surfaces {
+    for (surf, gt, handle) in &surfaces {
         let Some(mut m) = materials.get_mut(&handle.0) else { continue };
         let (scale, rot, pos) = gt.to_scale_rotation_translation();
         let sun = star_light(&sim, origin.0, pos);
         let e = &mut m.extension;
         e.sun = sun.unwrap_or(Vec4::ZERO);
+        e.eclipse = eclipses.0.get(&surf.0).copied().unwrap_or_default();
         e.center = pos.extend(scale.x);
         let inv = Mat3::from_quat(rot).transpose();
         e.rot0 = inv.row(0).extend(0.0);
