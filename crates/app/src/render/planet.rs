@@ -209,7 +209,8 @@ fn update_planet_uniforms(
         e.eclipse = eclipses.0.get(&surf.0).copied().unwrap_or_default();
         e.center = pos.extend(scale.x);
         let inv = Mat3::from_quat(rot).transpose();
-        e.rot0 = inv.row(0).extend(0.0);
+        let true_r = sim.system.get(surf.0).map_or(1.0, |b| (b.radius / METERS_PER_UNIT) as f32).max(1e-9);
+        e.rot0 = inv.row(0).extend(scale.x / true_r); // w: inflation ratio k
         e.rot1 = inv.row(1).extend(0.0);
         e.rot2 = inv.row(2).extend(0.0);
         // Cloud drift relative to the surface (about 3% of a rotation per day).

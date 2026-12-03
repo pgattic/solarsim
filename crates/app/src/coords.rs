@@ -93,10 +93,12 @@ fn sync_transforms(
         let Some(i) = sim.system.bodies.iter().position(|b| b.id == link.0) else { continue };
         let b = &sim.system.bodies[i];
         let p = positions[i];
+        // Cap only against bodies at least as massive: a moon is capped by its planet,
+        // but a planet is not shrunk by its own moons (it may visually cover them when far).
         let nearest = positions
             .iter()
             .enumerate()
-            .filter(|(j, _)| *j != i)
+            .filter(|(j, _)| *j != i && sim.system.bodies[*j].mass >= b.mass)
             .map(|(_, q)| q.distance(p))
             .fold(f32::INFINITY, f32::min);
         tf.translation = p;

@@ -490,9 +490,25 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     out.color = apply_pbr_lighting(pbr_input);
 
     // Analytic eclipses + ring shadow, evaluated on TRUE geometry (the mesh is inflated).
+    var shadow = vec3<f32>(1.0);
     if ecl.star.w > 0.0 {
         let fp = ecl.body.xyz + normalize(in.world_position.xyz - ecl.body.xyz) * ecl.body.w;
-        out.color = vec4<f32>(out.color.rgb * eclipse_light(fp, ecl) * ring_shadow(fp), out.color.a);
+        shadow = eclipse_light(fp, ecl) * ring_shadow(fp);
+        out.color = vec4<f32>(out.color.rgb * shadow, out.color.a);
+    }
+
+    // Visibility aid for inflated (far, few-pixel) bodies: exposure is metered elsewhere, so the
+    // physical shading would be black. Blend to display-referred marker shading with a phase.
+    let inflate = smoothstep(1.5, 4.0, planet.rot0.w);
+    if inflate > 0.0 && planet.sun.w > 0.0 {
+        let Ls = normalize(planet.sun.xyz - in.world_position.xyz);
+        let ndl = dot(normalize(in.world_normal), Ls);
+        let lit = smoothstep(-0.1, 0.25, ndl);
+        let a = clamp(s.albedo, vec3<f32>(0.0), vec3<f32>(1.0));
+        let m = max(max(a.r, max(a.g, a.b)), 0.05);
+        let col = mix(a, a / m, 0.7);
+        let k = (0.08 + 0.92 * lit * lum(shadow)) * 0.85;
+        out.color = vec4<f32>(mix(out.color.rgb, col * k, inflate), out.color.a);
     }
 
     // Faint city lights on the night side, scaled with the star's illuminance so they stay

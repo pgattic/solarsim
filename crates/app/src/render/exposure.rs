@@ -1,6 +1,8 @@
 //! Auto-exposure: ease the camera's EV100 toward the illuminance at the focus point.
 use super::star::LUMENS_PER_WATT;
-use crate::sim::{RenderOrigin, SimSet, SimState};
+use crate::coords::{METERS_PER_UNIT, from_render};
+use crate::sim::{Focus, RenderOrigin, SimSet, SimState};
+use physics::DVec3;
 use bevy::{camera::Exposure, prelude::*};
 use physics::BodyKind;
 
@@ -30,19 +32,42 @@ impl Plugin for ExposurePlugin {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn auto_exposure(
     time: Res<Time>,
     sim: Res<SimState>,
     origin: Res<RenderOrigin>,
+    focus: Res<Focus>,
+    camera: Query<&GlobalTransform, With<Camera3d>>,
     mut scene: ResMut<SceneExposure>,
     mut cameras: Query<&mut Exposure, With<Camera3d>>,
     mut first: Local<bool>,
 ) {
-    let mut lux = 0.0f64;
-    for b in &sim.system.bodies {
-        if let BodyKind::Star { luminosity_w, .. } = b.kind {
-            let d = (b.pos - origin.0).length().max(2.0 * b.radius);
-            lux += luminosity_w * LUMENS_PER_WATT / (4.0 * std::f64::consts::PI * d * d);
+    let illuminance = |p: DVec3| -> f64 {
+        let mut lux = 0.0f64;
+        for b in &sim.system.bodies {
+            if let BodyKind::Star { luminosity_w, .. } = b.kind {
+                let d = (b.pos - p).length().max(2.0 * b.radius);
+                lux += luminosity_w * LUMENS_PER_WATT / (4.0 * std::f64::consts::PI * d * d);
+            }
+        }
+        lux
+    };
+    let focus_lux = illuminance(origin.0);
+    // Far from the focused body, meter at the camera instead (blend in log space).
+    let mut lux = focus_lux;
+    if let Ok(cam) = camera.single() {
+        let cam_dist_m = cam.translation().length() as f64 * METERS_PER_UNIT;
+        let focus_r = match *focus {
+            Focus::Body(id) => sim.system.get(id).map_or(0.0, |b| b.radius),
+            Focus::Free(_) => 0.0,
+        };
+        let ratio = cam_dist_m / focus_r.max(1.0);
+        let w = ((ratio / 200.0).log10() / 0.7).clamp(0.0, 1.0); // full effect at 1000x radius
+        let w = w * w * (3.0 - 2.0 * w);
+        let cam_lux = illuminance(origin.0 + from_render(cam.translation()));
+        if w > 0.0 && focus_lux > 0.0 && cam_lux > 0.0 {
+            lux = (focus_lux.ln() * (1.0 - w) + cam_lux.ln() * w).exp();
         }
     }
     let target = if lux > 0.0 {
