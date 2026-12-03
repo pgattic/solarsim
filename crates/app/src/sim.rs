@@ -132,50 +132,20 @@ fn step_physics(
     }
 }
 
-fn spawn_bodies(
-    mut commands: Commands,
-    mut added: MessageReader<BodyAdded>,
-    mut sim: ResMut<SimState>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut unit_sphere: Local<Option<Handle<Mesh>>>,
-) {
-    let mesh = unit_sphere
-        .get_or_insert_with(|| meshes.add(Sphere::new(1.0).mesh().uv(48, 24)))
-        .clone();
+/// Spawns the bare root entity for each new body. Visuals are attached by `render/*` plugins
+/// via `On<Add<BodyLink>>` observers (look the body up in `SimState` by the link id).
+fn spawn_bodies(mut commands: Commands, mut added: MessageReader<BodyAdded>, mut sim: ResMut<SimState>) {
     for BodyAdded(id) in added.read() {
         if sim.entities.contains_key(id) {
             continue;
         }
         let Some(body) = sim.system.get(*id) else { continue };
         let name = Name::new(body.name.clone());
-        let visual = placeholder_visual(body, &mesh, &mut materials);
         let e = commands
-            .spawn((BodyLink(*id), Transform::default(), Visibility::default(), name, visual))
+            .spawn((BodyLink(*id), Transform::default(), Visibility::default(), name))
             .id();
         sim.entities.insert(*id, e);
     }
-}
-
-// ---- PLACEHOLDER VISUAL: a later render task replaces this function. ----
-/// Builds the temporary look of a body: a unit UV sphere (scaled via `Transform.scale`).
-fn placeholder_visual(
-    body: &physics::Body,
-    mesh: &Handle<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
-) -> (Mesh3d, MeshMaterial3d<StandardMaterial>) {
-    let material = if body.is_star() {
-        StandardMaterial {
-            base_color: Color::linear_rgb(40.0, 36.0, 28.0),
-            emissive: LinearRgba::rgb(40.0, 36.0, 28.0),
-            unlit: true,
-            ..default()
-        }
-    } else {
-        let c = body.visual.palette.first().copied().unwrap_or([0.5, 0.5, 0.5]);
-        StandardMaterial { base_color: Color::srgb(c[0], c[1], c[2]), ..default() }
-    };
-    (Mesh3d(mesh.clone()), MeshMaterial3d(materials.add(material)))
 }
 
 fn despawn_bodies(
