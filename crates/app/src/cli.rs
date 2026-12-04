@@ -25,6 +25,7 @@ impl Plugin for CliPlugin {
         let mut start_time = None;
         let mut demo = false;
         let mut sunside = None;
+        let mut preset: Option<String> = None;
         let mut args = std::env::args().skip(1);
         while let Some(a) = args.next() {
             match a.as_str() {
@@ -34,12 +35,22 @@ impl Plugin for CliPlugin {
                 "--warp" => warp = args.next().and_then(|v| v.parse::<f64>().ok()),
                 "--distance" => distance = args.next().and_then(|v| v.parse::<f64>().ok()),
                 "--time" => start_time = args.next().and_then(|v| v.parse::<f64>().ok()),
+                "--preset" => preset = args.next(),
                 "--demo-collision" => demo = true,
                 "--sunside" => sunside = args.next().and_then(|v| v.parse::<f32>().ok()),
                 other => warn!("unknown argument {other}"),
             }
         }
         // Requires SimPlugin to be registered first.
+        match preset.as_deref() {
+            Some("binary") => app.world_mut().resource_mut::<SimState>().system = physics::presets::binary_star(),
+            Some("solar") | None => {}
+            Some(o) => warn!("--preset: unknown preset {o}"),
+        }
+        if preset.is_some() && focus_name.is_none() {
+            let sys = &app.world().resource::<SimState>().system;
+            focus_name = sys.bodies.iter().max_by(|a, b| a.mass.total_cmp(&b.mass)).map(|b| b.name.clone());
+        }
         if let Some(name) = focus_name {
             let id = app
                 .world()

@@ -146,10 +146,10 @@ fn placement(
     gizmos.sphere(Isometry3d::from_translation(anchor), ghost_r, ghost).resolution(16);
     let mut circ = DVec3::ZERO;
     let mut att_vel = DVec3::ZERO;
-    if let Some(a) = sim.system.dominant_attractor(world, None).and_then(|a| sim.system.get(a)) {
-        circ = kepler::circular_velocity(world - a.pos, a.mass, mass);
-        att_vel = a.vel;
-        let ar = to_render(a.pos, origin.0);
+    if let Some(f) = sim.system.reference_frame(world, None) {
+        circ = kepler::circular_velocity(world - f.pos, f.mass, mass);
+        att_vel = f.vel;
+        let ar = to_render(f.pos, origin.0);
         let radius = Vec2::new(anchor.x - ar.x, anchor.z - ar.z).length();
         gizmos
             .circle(

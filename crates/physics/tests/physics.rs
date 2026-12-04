@@ -86,3 +86,35 @@ fn solar_system_year() {
     }
     let _ = G;
 }
+
+fn frame_names(s: &System, name: &str) -> Vec<String> {
+    let b = s.bodies.iter().find(|b| b.name == name).unwrap();
+    let f = s.reference_frame(b.pos, Some(b.id)).unwrap();
+    f.members.iter().map(|id| s.get(*id).unwrap().name.clone()).collect()
+}
+
+#[test]
+fn frames_solar_system() {
+    let s = presets::solar_system();
+    assert_eq!(frame_names(&s, "Earth"), ["Sun"]);
+    assert_eq!(frame_names(&s, "Moon"), ["Earth"]);
+    assert_eq!(frame_names(&s, "Io"), ["Jupiter"]);
+}
+
+#[test]
+fn frames_binary_star() {
+    let mut s = presets::binary_star();
+    for n in ["Star A", "Star B", "Circum I", "Circum II"] {
+        let mut f = frame_names(&s, n);
+        f.sort();
+        assert_eq!(f, ["Star A", "Star B"], "{n}");
+    }
+    let f = s.reference_frame(s.bodies[2].pos, Some(s.bodies[2].id)).unwrap();
+    for _ in 0..30 {
+        s.step(DAY);
+    }
+    let g = f.refresh(&s.bodies).unwrap();
+    assert_eq!(g.members, f.members);
+    assert!(g.contains(f.members[0]));
+    assert!(g.pos.length() < 1e9, "barycentre should stay put");
+}

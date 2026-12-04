@@ -47,7 +47,8 @@ struct Sample {
 #[derive(Default)]
 struct Trail {
     pts: VecDeque<Sample>,
-    attractor: Option<BodyId>,
+    /// Identity (member ids) of the reference frame the samples are relative to.
+    frame: Option<Vec<BodyId>>,
 }
 
 impl Trail {
@@ -134,14 +135,15 @@ fn sample(
     let t = sim.system.time_s;
     let mut any = false;
     for b in &sim.system.bodies {
-        // Only a heavier body counts as a parent (the Sun must not orbit Jupiter).
-        let attr = sim.system.dominant_attractor(b.pos, Some(b.id)).and_then(|id| sim.system.get(id)).filter(|a| a.mass > b.mass);
-        let attr_id = attr.map(|a| a.id);
-        let rel = attr.map_or(b.pos, |a| b.pos - a.pos);
+        // A heavier single body counts as a parent (the Sun must not orbit Jupiter); a binary
+        // frame always counts, including for its own members (each orbits the barycentre).
+        let fr = sim.system.reference_frame(b.pos, Some(b.id)).filter(|f| f.contains(b.id) || f.mass > b.mass);
+        let fr_id = fr.as_ref().map(|f| f.members.clone());
+        let rel = fr.as_ref().map_or(b.pos, |f| b.pos - f.pos);
         let trail = trails.map.entry(b.id).or_default();
-        if trail.attractor != attr_id {
+        if trail.frame != fr_id {
             trail.pts.clear();
-            trail.attractor = attr_id;
+            trail.frame = fr_id;
         }
         let sample = Sample { t, abs: b.pos, rel };
         let Some(&last) = trail.pts.back() else {
@@ -154,9 +156,10 @@ fn sample(
         } else {
             0.0
         };
-        let period = attr.map_or(f64::INFINITY, |a| {
-            let r = rel.length().max(1.0);
-            std::f64::consts::TAU * (r * r * r / (G * (a.mass + b.mass))).sqrt()
+        let period = fr.as_ref().map_or(f64::INFINITY, |f| {
+            let (cp, _, cm) = crate::interact::velocity::orbit_centre(f, b, &sim.system.bodies);
+            let r = (b.pos - cp).length().max(1.0);
+            std::f64::consts::TAU * (r * r * r / (G * (cm + b.mass))).sqrt()
         });
         if arc >= MIN_ARC || (t - last.t) >= period / 360.0 {
             trail.push(sample);
@@ -216,6 +219,24 @@ fn draw(
     };
     // World units per screen pixel at distance d (fov 45 degrees).
     let px_k = 2.0 * (std::f32::consts::FRAC_PI_8).tan() / window.height().max(1.0);
+    // Subtle "+" at each binary barycentre.
+    if *frame == TrailFrame::RelativeToParent && focus_now.is_none() {
+        let mut seen: Vec<&Vec<BodyId>> = Vec::new();
+        for ids in trails.map.values().filter_map(|t| t.frame.as_ref()).filter(|ids| ids.len() == 2) {
+            if seen.contains(&ids) {
+                continue;
+            }
+            seen.push(ids);
+            if let Some(f) = frame_now(&sim, ids) {
+                let p = to_render(f.pos, origin.0);
+                let s = 5.0 * px_k * p.distance(cam_tf.translation).max(1e-6);
+                let (r, u) = (cam_tf.right() * s, cam_tf.up() * s);
+                let grey = Color::srgba(0.6, 0.6, 0.65, 0.4);
+                gizmos.line(p - r, p + r, grey);
+                gizmos.line(p - u, p + u, grey);
+            }
+        }
+    }
     let mut pts: Vec<Vec3> = Vec::with_capacity(MAX_POINTS + 1);
     for b in &sim.system.bodies {
         let Some(trail) = trails.map.get(&b.id) else { continue };
@@ -234,8 +255,8 @@ fn draw(
                 pts.push(to_render(b.pos, origin.0));
             }
             (_, _, TrailFrame::RelativeToParent) => {
-                let attr = trail.attractor.and_then(|id| sim.system.get(id));
-                let base = attr.map_or(DVec3::ZERO, |a| a.pos);
+                let fr = trail.frame.as_deref().and_then(|ids| frame_now(&sim, ids));
+                let base = fr.as_ref().map_or(DVec3::ZERO, |f| f.pos);
                 let mut max_rel = 0.0f64;
                 pts.extend(trail.pts.iter().map(|s| {
                     max_rel = max_rel.max(s.rel.length());
@@ -262,7 +283,7 @@ fn draw(
         if (hi - lo).length() < MIN_EXTENT_PX * per_px {
             continue;
         }
-        if *frame == TrailFrame::RelativeToParent && (trail.attractor.is_none() || orbit_r < MIN_ORBIT_PX * per_px) {
+        if *frame == TrailFrame::RelativeToParent && (trail.frame.is_none() || orbit_r < MIN_ORBIT_PX * per_px) {
             continue;
         }
         let c = body_colour(&sim, b.id);
@@ -274,4 +295,9 @@ fn draw(
             (*p, LinearRgba::new(c.x, c.y, c.z, a0 * f.powf(1.6)))
         }));
     }
+}
+
+/// Current state of the frame with the given member ids.
+fn frame_now(sim: &SimState, ids: &[BodyId]) -> Option<physics::kepler::Frame> {
+    physics::kepler::Frame { members: ids.to_vec(), mass: 0.0, pos: DVec3::ZERO, vel: DVec3::ZERO }.refresh(&sim.system.bodies)
 }

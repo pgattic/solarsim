@@ -105,4 +105,9 @@ impl System {
     pub fn dominant_attractor(&self, pos: DVec3, exclude: Option<BodyId>) -> Option<BodyId> {
         kepler::dominant_attractor(&self.bodies, pos, exclude)
     }
+
+    /// Reference frame (body or binary barycentre) at `pos` (see kepler::reference_frame).
+    pub fn reference_frame(&self, pos: DVec3, exclude: Option<BodyId>) -> Option<kepler::Frame> {
+        kepler::reference_frame(&self.bodies, pos, exclude)
+    }
 }

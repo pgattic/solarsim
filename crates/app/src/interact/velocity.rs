@@ -5,6 +5,7 @@ use crate::coords::{from_render, to_render};
 use crate::sim::{RenderOrigin, Selected, SimSet, SimState, TimeWarp};
 use crate::ui::{UiHasKeyboard, UiHasPointer};
 use bevy::prelude::*;
+use physics::kepler::Frame;
 use physics::{BodyId, BodyKind, DVec3, G, StepConfig, YEAR, kepler};
 
 pub const PX_MIN: f32 = 40.0;
@@ -44,11 +45,23 @@ pub fn set_mass(b: &mut physics::Body, mass: f64) {
     b.mass = mass;
 }
 
-/// Set the body's velocity to a circular orbit around its dominant attractor.
+/// Centre the body's own Keplerian orbit is measured about: (pos, vel, mass). A binary member
+/// orbits its partner; anything else orbits the frame (body or barycentre).
+pub fn orbit_centre(frame: &Frame, b: &physics::Body, bodies: &[physics::Body]) -> (DVec3, DVec3, f64) {
+    if frame.contains(b.id)
+        && let Some(p) = frame.members.iter().find(|m| **m != b.id).and_then(|m| bodies.iter().find(|o| o.id == *m))
+    {
+        return (p.pos, p.vel, p.mass);
+    }
+    (frame.pos, frame.vel, frame.mass)
+}
+
+/// Set the body's velocity to a circular orbit around its reference frame.
 pub fn circularize(sim: &mut SimState, id: BodyId) {
     let Some(b) = sim.system.get(id) else { return };
-    let Some(a) = sim.system.dominant_attractor(b.pos, Some(id)).and_then(|a| sim.system.get(a)) else { return };
-    let v = a.vel + kepler::circular_velocity(b.pos - a.pos, a.mass, b.mass);
+    let Some(f) = sim.system.reference_frame(b.pos, Some(id)) else { return };
+    let (cp, cv, cm) = orbit_centre(&f, b, &sim.system.bodies);
+    let v = cv + kepler::circular_velocity(b.pos - cp, cm, b.mass);
     if let Some(b) = sim.system.get_mut(id) {
         b.vel = v;
     }
@@ -103,7 +116,7 @@ pub struct Aim {
 #[derive(Resource, Default)]
 struct Prediction {
     body: Option<BodyId>,
-    att: Option<BodyId>,
+    frame: Option<Frame>,
     points: Vec<DVec3>,
     hit: Option<DVec3>,
     timer: f32,
@@ -171,11 +184,11 @@ fn velocity_input(
         end_aim(&mut gesture, &mut aim, &mut warp, &mut auto);
         return;
     };
-    let Some(att) = sim.system.dominant_attractor(b.pos, Some(id)).and_then(|a| sim.system.get(a)) else {
+    let Some(frame) = sim.system.reference_frame(b.pos, Some(id)) else {
         return;
     };
-    let (att_vel, body_pos) = (att.vel, b.pos);
-    let rel_vel = b.vel - att.vel;
+    let (att_vel, body_pos) = (frame.vel, b.pos);
+    let rel_vel = b.vel - frame.vel;
 
     let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
     if !kb.0 && !ctrl {
@@ -296,38 +309,39 @@ fn predict(
     pred.body = Some(id);
     pred.points.clear();
     pred.hit = None;
-    pred.att = None;
+    pred.frame = None;
     let Some(b) = sim.system.get(id) else { return };
-    let Some(att) = sim.system.dominant_attractor(b.pos, Some(id)).and_then(|a| sim.system.get(a)) else {
+    let Some(frame) = sim.system.reference_frame(b.pos, Some(id)) else {
         return;
     };
-    let (att_id, att_mass, att_vel, att_pos) = (att.id, att.mass, att.vel, att.pos);
-    let rel_vel = aim.rel_vel.unwrap_or(b.vel - att_vel);
-    let r = (b.pos - att_pos).length().max(1.0);
-    let mu = G * (att_mass + b.mass);
-    let dt = horizon(r, rel_vel, mu) / SAMPLES as f64;
+    let rel_vel = aim.rel_vel.unwrap_or(b.vel - frame.vel);
+    let new_vel = frame.vel + rel_vel;
+    let (cp, cv, cm) = orbit_centre(&frame, b, &sim.system.bodies);
+    let r = (b.pos - cp).length().max(1.0);
+    let mu = G * (cm + b.mass);
+    let dt = horizon(r, new_vel - cv, mu) / SAMPLES as f64;
 
     let mut sys = sim.system.clone();
-    sys.bodies.retain(|o| o.id == id || o.id == att_id || o.mass > 1e-6 * att_mass);
+    sys.bodies.retain(|o| o.id == id || frame.contains(o.id) || o.mass > 1e-6 * frame.mass);
     sys.config = StepConfig { eta: 0.03, max_substeps: 400 };
     if let Some(sb) = sys.get_mut(id) {
-        sb.vel = att_vel + rel_vel;
+        sb.vel = new_vel;
     }
-    pred.points.push(b.pos - att_pos);
+    pred.points.push(b.pos - frame.pos);
     for _ in 0..SAMPLES {
         let report = sys.step(dt);
-        let a_pos = sys.get(att_id).map(|a| a.pos);
+        let f_pos = frame.refresh(&sys.bodies).map(|f| f.pos);
         if let Some(ev) = report.collisions.iter().find(|e| e.survivor == id || e.absorbed == id) {
-            pred.hit = Some(ev.pos - a_pos.unwrap_or(ev.pos));
+            pred.hit = Some(ev.pos - f_pos.unwrap_or(ev.pos));
             break;
         }
-        let (Some(sb), Some(ap)) = (sys.get(id), a_pos) else { break };
-        pred.points.push(sb.pos - ap);
+        let (Some(sb), Some(fp)) = (sys.get(id), f_pos) else { break };
+        pred.points.push(sb.pos - fp);
         if report.throttled {
             break;
         }
     }
-    pred.att = Some(att_id);
+    pred.frame = Some(frame);
 }
 
 fn draw_prediction(
@@ -338,11 +352,11 @@ fn draw_prediction(
     cam: Single<(&GlobalTransform, &Projection), With<Camera3d>>,
     mut gizmos: Gizmos<AimGizmos>,
 ) {
-    let Some(att) = pred.att.and_then(|a| sim.system.get(a)) else { return };
+    let Some(f) = pred.frame.as_ref().and_then(|f| f.refresh(&sim.system.bodies)) else { return };
     if pred.points.len() < 2 {
         return;
     }
-    let base = to_render(att.pos, origin.0);
+    let base = to_render(f.pos, origin.0);
     let col = Color::srgba(0.75, 0.95, 1.0, 0.6);
     let pts: Vec<Vec3> = pred.points.iter().map(|p| base + to_render(*p, DVec3::ZERO)).collect();
     for seg in pts.windows(2).step_by(2) {

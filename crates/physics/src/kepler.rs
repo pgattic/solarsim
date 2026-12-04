@@ -91,6 +91,63 @@ pub fn dominant_attractor(bodies: &[Body], pos: DVec3, exclude: Option<BodyId>) 
     best_hill.or(best_pull).map(|(id, _)| id)
 }
 
+/// What a body orbits: one body, or the barycentre of a bound, comparable-mass pair.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Frame {
+    /// One or two body ids, sorted.
+    pub members: Vec<BodyId>,
+    pub mass: f64,
+    pub pos: DVec3,
+    pub vel: DVec3,
+}
+
+/// Minimum mass ratio (light/heavy) for a pair to count as a binary.
+pub const BINARY_MASS_RATIO: f64 = 0.1;
+
+fn frame_of(bodies: &[Body], ids: &[BodyId]) -> Option<Frame> {
+    let mut members = ids.to_vec();
+    members.sort();
+    members.dedup();
+    let (mut mass, mut pos, mut vel) = (0.0, DVec3::ZERO, DVec3::ZERO);
+    for id in &members {
+        let b = bodies.iter().find(|b| b.id == *id)?;
+        mass += b.mass;
+        pos += b.pos * b.mass;
+        vel += b.vel * b.mass;
+    }
+    (mass > 0.0).then(|| Frame { members, mass, pos: pos / mass, vel: vel / mass })
+}
+
+/// Reference frame for a body/point at `pos`: the dominant attractor, or the barycentre of it and
+/// its own dominant attractor when they form a bound pair of comparable mass.
+pub fn reference_frame(bodies: &[Body], pos: DVec3, exclude: Option<BodyId>) -> Option<Frame> {
+    let a_id = dominant_attractor(bodies, pos, exclude)?;
+    let a = bodies.iter().find(|b| b.id == a_id)?;
+    if let Some(p_id) = dominant_attractor(bodies, a.pos, Some(a.id))
+        && let Some(p) = bodies.iter().find(|b| b.id == p_id)
+    {
+        let ratio = a.mass.min(p.mass) / a.mass.max(p.mass);
+        let dr = (a.pos - p.pos).length().max(1.0);
+        let dv = (a.vel - p.vel).length();
+        let eps = 0.5 * dv * dv - G * (a.mass + p.mass) / dr;
+        if ratio >= BINARY_MASS_RATIO && eps < 0.0 {
+            return frame_of(bodies, &[a.id, p.id]);
+        }
+    }
+    frame_of(bodies, &[a.id])
+}
+
+impl Frame {
+    /// Recompute pos/vel/mass from current bodies (None if a member is gone).
+    pub fn refresh(&self, bodies: &[Body]) -> Option<Frame> {
+        frame_of(bodies, &self.members)
+    }
+
+    pub fn contains(&self, id: BodyId) -> bool {
+        self.members.contains(&id)
+    }
+}
+
 /// Main-sequence estimates for a star of mass m (kg): (luminosity W, radius m, temperature K).
 /// L ~ M^3.5 (piecewise ok), R ~ M^0.8, T from Stefan–Boltzmann.
 pub fn main_sequence(mass: f64) -> (f64, f64, f64) {

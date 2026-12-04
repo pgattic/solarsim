@@ -123,10 +123,21 @@ struct OrbitInfo {
 
 fn orbit_info(sim: &SimState, id: BodyId) -> Option<OrbitInfo> {
     let b = sim.system.get(id)?;
-    let a = sim.system.get(sim.system.dominant_attractor(b.pos, Some(id))?)?;
-    let r = b.pos - a.pos;
-    let v = b.vel - a.vel;
-    let mu = G * (a.mass + b.mass);
+    let f = sim.system.reference_frame(b.pos, Some(id))?;
+    let (cp, cv, cm) = crate::interact::velocity::orbit_centre(&f, b, &sim.system.bodies);
+    let r = b.pos - cp;
+    let v = b.vel - cv;
+    let mu = G * (cm + b.mass);
+    let name_of = |m: &BodyId| sim.system.get(*m).map_or("?".to_string(), |o| o.name.clone());
+    let names = f.members.iter().map(name_of).collect::<Vec<_>>().join(" + ");
+    let att_name = if f.contains(id) {
+        let partner = f.members.iter().find(|m| **m != id).map(name_of).unwrap_or_default();
+        format!("{partner} (binary: {names})")
+    } else if f.members.len() > 1 {
+        format!("{names} barycentre")
+    } else {
+        names
+    };
     let dist = r.length();
     let eps = 0.5 * v.length_squared() - mu / dist.max(1.0);
     let period = (eps < 0.0).then(|| {
@@ -134,7 +145,7 @@ fn orbit_info(sim: &SimState, id: BodyId) -> Option<OrbitInfo> {
         std::f64::consts::TAU * (sma * sma * sma / mu).sqrt()
     });
     let evec = (r * (v.length_squared() - mu / dist.max(1.0)) - v * r.dot(v)) / mu;
-    Some(OrbitInfo { att_name: a.name.clone(), dist, speed: v.length(), period, ecc: evec.length() })
+    Some(OrbitInfo { att_name, dist, speed: v.length(), period, ecc: evec.length() })
 }
 
 fn mass_text(m: f64) -> String {
