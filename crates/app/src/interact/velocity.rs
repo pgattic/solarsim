@@ -15,6 +15,8 @@ const LOG_SPAN: f64 = 3.5; // up to ~316 km/s
 const HANDLE_PX: f32 = 8.0;
 const GRAB_PX: f32 = 10.0;
 const SAMPLES: usize = 400;
+/// Predictions cheaper than this many physics substeps are recomputed every frame.
+const PER_FRAME_BUDGET: u32 = 6000;
 
 /// Gizmo group drawn on top of everything (interaction overlays).
 #[derive(Default, Reflect, GizmoConfigGroup)]
@@ -120,6 +122,13 @@ struct Prediction {
     points: Vec<DVec3>,
     hit: Option<DVec3>,
     timer: f32,
+    /// Sim time the prediction was computed at (recompute whenever it changes).
+    computed_at: f64,
+    /// Index of the sample interval containing `computed_at`; samples are aligned to multiples of
+    /// the step in absolute sim time so the dash pattern stays fixed along the orbit.
+    first_interval: i64,
+    /// Physics substeps the last prediction took (cost estimate).
+    cost: u32,
 }
 
 pub struct VelocityPlugin;
@@ -302,9 +311,17 @@ fn predict(
     };
     let aiming = aim.rel_vel.is_some();
     pred.timer += time.delta_secs();
-    if !aiming && pred.timer < 0.1 && pred.body == Some(id) {
+    // Recompute every frame while sim time advances: a stale path starts where the body *was*,
+    // and at high warp the body visibly slides off it between refreshes. When paused, refresh
+    // occasionally to pick up edits (mass changes etc.).
+    let time_moved = sim.system.time_s != pred.computed_at;
+    // Expensive predictions (outer planets: long horizons) fall back to 10 Hz.
+    let cheap = pred.cost < PER_FRAME_BUDGET;
+    let due = if time_moved { cheap || pred.timer >= 0.1 } else { pred.timer >= 0.25 };
+    if !aiming && !due && pred.body == Some(id) {
         return;
     }
+    pred.computed_at = sim.system.time_s;
     pred.timer = 0.0;
     pred.body = Some(id);
     pred.points.clear();
@@ -319,7 +336,10 @@ fn predict(
     let (cp, cv, cm) = orbit_centre(&frame, b, &sim.system.bodies);
     let r = (b.pos - cp).length().max(1.0);
     let mu = G * (cm + b.mass);
-    let dt = horizon(r, new_vel - cv, mu) / SAMPLES as f64;
+    // Quantize the step (1/8-octave bins) so tiny orbit perturbations don't shift the
+    // time-aligned dash pattern from frame to frame.
+    let raw_dt = horizon(r, new_vel - cv, mu) / SAMPLES as f64;
+    let dt = ((raw_dt.log2() * 8.0).round() / 8.0).exp2();
 
     let mut sys = sim.system.clone();
     sys.bodies.retain(|o| o.id == id || frame.contains(o.id) || o.mass > 1e-6 * frame.mass);
@@ -328,8 +348,17 @@ fn predict(
         sb.vel = new_vel;
     }
     pred.points.push(b.pos - frame.pos);
-    for _ in 0..SAMPLES {
-        let report = sys.step(dt);
+    // Align sample times to multiples of `dt` in absolute sim time (first step is partial).
+    let t0 = sim.system.time_s;
+    pred.first_interval = (t0 / dt).floor() as i64;
+    let mut cost = 0u32;
+    let mut first = dt - t0.rem_euclid(dt);
+    if first < 1e-3 * dt {
+        first += dt;
+    }
+    for i in 0..SAMPLES {
+        let report = sys.step(if i == 0 { first } else { dt });
+        cost += report.substeps;
         let f_pos = frame.refresh(&sys.bodies).map(|f| f.pos);
         if let Some(ev) = report.collisions.iter().find(|e| e.survivor == id || e.absorbed == id) {
             pred.hit = Some(ev.pos - f_pos.unwrap_or(ev.pos));
@@ -342,6 +371,7 @@ fn predict(
         }
     }
     pred.frame = Some(frame);
+    pred.cost = cost;
 }
 
 fn draw_prediction(
@@ -359,8 +389,11 @@ fn draw_prediction(
     let base = to_render(f.pos, origin.0);
     let col = Color::srgba(0.75, 0.95, 1.0, 0.6);
     let pts: Vec<Vec3> = pred.points.iter().map(|p| base + to_render(*p, DVec3::ZERO)).collect();
-    for seg in pts.windows(2).step_by(2) {
-        gizmos.line(seg[0], seg[1], col);
+    // Dash parity follows absolute sim-time intervals, so dashes don't flicker as the start moves.
+    for (i, seg) in pts.windows(2).enumerate() {
+        if (pred.first_interval + i as i64).rem_euclid(2) == 0 {
+            gizmos.line(seg[0], seg[1], col);
+        }
     }
     if let Some(h) = pred.hit {
         let (gt, proj) = *cam;
