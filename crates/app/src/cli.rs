@@ -101,10 +101,17 @@ impl Plugin for CliPlugin {
                                           ready: Res<PipelinesReady>,
                                           time: Res<Time<Real>>,
                                           mut ready_since: Local<Option<f32>>,
-                                          mut done: Local<bool>| {
+                                          mut done: Local<bool>,
+                                          cam: Query<&Transform, With<Camera3d>>,
+                                          mut warp: ResMut<TimeWarp>,
+                                          mut selected: ResMut<crate::sim::Selected>,
+                                          mut orbit: ResMut<crate::camera::OrbitCam>| {
                 if *done {
                     return;
                 }
+                // Frame Earth plus the incoming body; keep re-asserting until the spawn because the
+                // camera retargets its distance on the initial focus change.
+                orbit.target_distance_m = DEMO_CAM_DIST_M;
                 if !ready.0 {
                     *ready_since = None;
                     return;
@@ -115,10 +122,17 @@ impl Plugin for CliPlugin {
                 }
                 *done = true;
                 let Some(earth) = sim.system.bodies.iter().find(|b| b.name == "Earth").cloned() else { return };
-                // Head-on at 15 km/s, first contact about one second later.
-                let dir = DVec3::new(0.6, 0.8, 0.0);
-                let speed = 15.0e3;
-                let gap = earth.radius + 1.7374e6 + speed * 1.0;
+                // Come in from the right-hand side of the screen (camera's right vector mapped to
+                // the physics frame), starting ~6 Earth radii out, aimed straight at Earth. The
+                // relative velocity is radial, so Earth's gravity only speeds it up — it still hits.
+                let dir = cam
+                    .single()
+                    .map(|t| crate::coords::from_render(*t.right()).normalize())
+                    .unwrap_or(DVec3::X);
+                let speed = 12.0e3;
+                let gap = DEMO_START_GAP_M;
+                warp.rate = DEMO_WARP;
+                warp.paused = false;
                 let mut b = physics::Body::new(
                     "Impactor",
                     physics::BodyKind::Rocky,
@@ -130,6 +144,8 @@ impl Plugin for CliPlugin {
                 b.color_seed = 7;
                 let id = sim.system.add(b);
                 added.write(BodyAdded(id));
+                // Selected => its predicted path (ending in a red collision X) is drawn.
+                selected.0 = Some(id);
             });
         }
         // Debug aid: put the camera on the Sun side of the focus body (`--sunside <yaw offset deg>`).
@@ -207,6 +223,12 @@ fn screenshot_flow(
 
 /// Seconds of continuous "all pipelines compiled" before the demo impactor is spawned.
 const DEMO_SETTLE_S: f32 = 1.5;
+/// Demo impactor start distance from Earth's centre (~6 Earth radii), metres.
+const DEMO_START_GAP_M: f64 = 4.0e7;
+/// Sim warp during the demo approach (~5 s real time to impact).
+const DEMO_WARP: f64 = 600.0;
+/// Camera distance from Earth during the demo, metres.
+const DEMO_CAM_DIST_M: f64 = 1.1e8;
 
 /// True once the render world has no pipelines left to compile (pattern from Bevy's
 /// `showcase/loading_screen.rs` example).
