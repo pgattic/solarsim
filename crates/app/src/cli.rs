@@ -1,4 +1,4 @@
-//! Command-line flags: `--screenshot <path> --frames N --focus <BodyName> --warp <rate>`.
+//! Command-line flags: `--screenshot <path> --frames N --focus <BodyName> --select <BodyName> --warp <rate>` (+ debug aids below).
 use crate::sim::{BodyAdded, Focus, SimState, TimeWarp};
 use physics::DVec3;
 use bevy::{
@@ -20,6 +20,7 @@ impl Plugin for CliPlugin {
     fn build(&self, app: &mut App) {
         let mut cli = Cli { frames: 120, ..default() };
         let mut focus_name = None;
+        let mut select_name: Option<String> = None;
         let mut warp = None;
         let mut distance = None;
         let mut start_time = None;
@@ -32,6 +33,7 @@ impl Plugin for CliPlugin {
                 "--screenshot" => cli.screenshot = args.next(),
                 "--frames" => cli.frames = args.next().and_then(|v| v.parse().ok()).unwrap_or(120),
                 "--focus" => focus_name = args.next(),
+                "--select" => select_name = args.next(),
                 "--warp" => warp = args.next().and_then(|v| v.parse::<f64>().ok()),
                 "--distance" => distance = args.next().and_then(|v| v.parse::<f64>().ok()),
                 "--time" => start_time = args.next().and_then(|v| v.parse::<f64>().ok()),
@@ -50,6 +52,14 @@ impl Plugin for CliPlugin {
         if preset.is_some() && focus_name.is_none() {
             let sys = &app.world().resource::<SimState>().system;
             focus_name = sys.bodies.iter().max_by(|a, b| a.mass.total_cmp(&b.mass)).map(|b| b.name.clone());
+        }
+        if let Some(name) = select_name {
+            let id = app.world().resource::<SimState>().system.bodies.iter()
+                .find(|b| b.name.eq_ignore_ascii_case(&name)).map(|b| b.id);
+            match id {
+                Some(id) => app.world_mut().resource_mut::<crate::sim::Selected>().0 = Some(id),
+                None => warn!("--select: no body named {name}"),
+            }
         }
         if let Some(name) = focus_name {
             let id = app

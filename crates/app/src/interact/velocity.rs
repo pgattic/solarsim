@@ -17,6 +17,8 @@ const GRAB_PX: f32 = 10.0;
 const SAMPLES: usize = 400;
 /// Predictions cheaper than this many physics substeps are recomputed every frame.
 const PER_FRAME_BUDGET: u32 = 6000;
+/// Curve subdivisions per predicted-path sample interval.
+const HERMITE_SUBDIV: usize = 8;
 
 /// Gizmo group drawn on top of everything (interaction overlays).
 #[derive(Default, Reflect, GizmoConfigGroup)]
@@ -119,7 +121,8 @@ pub struct Aim {
 struct Prediction {
     body: Option<BodyId>,
     frame: Option<Frame>,
-    points: Vec<DVec3>,
+    /// (position, velocity) relative to the frame, and the duration of the segment ending here.
+    points: Vec<(DVec3, DVec3, f64)>,
     hit: Option<DVec3>,
     timer: f32,
     /// Sim time the prediction was computed at (recompute whenever it changes).
@@ -290,7 +293,9 @@ fn horizon(r: f64, rel_vel: DVec3, mu: f64) -> f64 {
     let eps = 0.5 * v * v - mu / r;
     if eps < 0.0 {
         let a = -mu / (2.0 * eps);
-        (1.5 * std::f64::consts::TAU * (a * a * a / mu).sqrt()).clamp(60.0, 400.0 * YEAR)
+        // Just under one orbit: longer horizons lap back past the body and draw a second,
+        // slightly offset line through it.
+        (0.97 * std::f64::consts::TAU * (a * a * a / mu).sqrt()).clamp(60.0, 400.0 * YEAR)
     } else {
         (10.0 * r / v).clamp(60.0, 30.0 * YEAR)
     }
@@ -347,7 +352,7 @@ fn predict(
     if let Some(sb) = sys.get_mut(id) {
         sb.vel = new_vel;
     }
-    pred.points.push(b.pos - frame.pos);
+    pred.points.push((b.pos - frame.pos, new_vel - frame.vel, 0.0));
     // Align sample times to multiples of `dt` in absolute sim time (first step is partial).
     let t0 = sim.system.time_s;
     pred.first_interval = (t0 / dt).floor() as i64;
@@ -357,15 +362,16 @@ fn predict(
         first += dt;
     }
     for i in 0..SAMPLES {
-        let report = sys.step(if i == 0 { first } else { dt });
+        let h = if i == 0 { first } else { dt };
+        let report = sys.step(h);
         cost += report.substeps;
-        let f_pos = frame.refresh(&sys.bodies).map(|f| f.pos);
+        let f_now = frame.refresh(&sys.bodies);
         if let Some(ev) = report.collisions.iter().find(|e| e.survivor == id || e.absorbed == id) {
-            pred.hit = Some(ev.pos - f_pos.unwrap_or(ev.pos));
+            pred.hit = Some(ev.pos - f_now.as_ref().map_or(ev.pos, |f| f.pos));
             break;
         }
-        let (Some(sb), Some(fp)) = (sys.get(id), f_pos) else { break };
-        pred.points.push(sb.pos - fp);
+        let (Some(sb), Some(fr)) = (sys.get(id), f_now) else { break };
+        pred.points.push((sb.pos - fr.pos, sb.vel - fr.vel, report.advanced_s));
         if report.throttled {
             break;
         }
@@ -386,19 +392,31 @@ fn draw_prediction(
     if pred.points.len() < 2 {
         return;
     }
-    let base = to_render(f.pos, origin.0);
     let col = Color::srgba(0.75, 0.95, 1.0, 0.6);
-    let pts: Vec<Vec3> = pred.points.iter().map(|p| base + to_render(*p, DVec3::ZERO)).collect();
+    // Each sample interval is drawn as a cubic Hermite curve through the sampled positions and
+    // velocities (in f64, relative to the live frame), so the path stays on the true orbit even
+    // when zoomed far in — straight chords between samples cut inside the curve.
     // Dash parity follows absolute sim-time intervals, so dashes don't flicker as the start moves.
-    for (i, seg) in pts.windows(2).enumerate() {
-        if (pred.first_interval + i as i64).rem_euclid(2) == 0 {
-            gizmos.line(seg[0], seg[1], col);
+    for (i, w) in pred.points.windows(2).enumerate() {
+        if (pred.first_interval + i as i64).rem_euclid(2) != 0 {
+            continue;
         }
+        let ((p0, v0, _), (p1, v1, h)) = (w[0], w[1]);
+        let at = |s: f64| {
+            let (s2, s3) = (s * s, s * s * s);
+            let p = p0 * (2.0 * s3 - 3.0 * s2 + 1.0)
+                + v0 * (h * (s3 - 2.0 * s2 + s))
+                + p1 * (-2.0 * s3 + 3.0 * s2)
+                + v1 * (h * (s3 - s2));
+            to_render(f.pos + p, origin.0)
+        };
+        let pts: Vec<Vec3> = (0..=HERMITE_SUBDIV).map(|k| at(k as f64 / HERMITE_SUBDIV as f64)).collect();
+        gizmos.linestrip(pts, col);
     }
     if let Some(h) = pred.hit {
         let (gt, proj) = *cam;
         let view = View::new(gt, proj, &window);
-        let p = base + to_render(h, DVec3::ZERO);
+        let p = to_render(f.pos + h, origin.0);
         let s = 6.0 * view.px_world(p);
         let (r, u) = (view.rot * Vec3::X * s, view.rot * Vec3::Y * s);
         let red = Color::srgb(1.0, 0.15, 0.1);
