@@ -90,12 +90,30 @@ impl Plugin for CliPlugin {
             if let Some(id) = earth {
                 *app.world_mut().resource_mut::<Focus>() = Focus::Body(id);
             }
-            let spawn_at = cli.frames.saturating_sub(60);
-            app.add_systems(Update, move |mut sim: ResMut<SimState>, mut added: MessageWriter<BodyAdded>, mut n: Local<u32>| {
-                *n += 1;
-                if *n != spawn_at.max(2) {
+            // Wait until every render pipeline (planet/atmosphere shaders etc.) has compiled, then
+            // let the viewer see Earth for a moment before the impactor appears. Otherwise Earth
+            // pops in at the same moment as the impact.
+            app.init_resource::<PipelinesReady>();
+            app.sub_app_mut(bevy::render::RenderApp)
+                .add_systems(bevy::render::ExtractSchedule, update_pipelines_ready);
+            app.add_systems(Update, move |mut sim: ResMut<SimState>,
+                                          mut added: MessageWriter<BodyAdded>,
+                                          ready: Res<PipelinesReady>,
+                                          time: Res<Time<Real>>,
+                                          mut ready_since: Local<Option<f32>>,
+                                          mut done: Local<bool>| {
+                if *done {
                     return;
                 }
+                if !ready.0 {
+                    *ready_since = None;
+                    return;
+                }
+                let since = *ready_since.get_or_insert(time.elapsed_secs());
+                if time.elapsed_secs() - since < DEMO_SETTLE_S {
+                    return;
+                }
+                *done = true;
                 let Some(earth) = sim.system.bodies.iter().find(|b| b.name == "Earth").cloned() else { return };
                 // Head-on at 15 km/s, first contact about one second later.
                 let dir = DVec3::new(0.6, 0.8, 0.0);
@@ -184,5 +202,22 @@ fn screenshot_flow(
             exit.write(AppExit::Success);
         }
         _ => {}
+    }
+}
+
+/// Seconds of continuous "all pipelines compiled" before the demo impactor is spawned.
+const DEMO_SETTLE_S: f32 = 1.5;
+
+/// True once the render world has no pipelines left to compile (pattern from Bevy's
+/// `showcase/loading_screen.rs` example).
+#[derive(Resource, Default)]
+struct PipelinesReady(bool);
+
+fn update_pipelines_ready(
+    mut main_world: ResMut<bevy::render::MainWorld>,
+    pipelines: Res<bevy::render::render_resource::PipelineCache>,
+) {
+    if let Some(mut r) = main_world.get_resource_mut::<PipelinesReady>() {
+        r.0 = pipelines.waiting_pipelines().count() == 0;
     }
 }
