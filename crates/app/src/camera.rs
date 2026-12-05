@@ -16,6 +16,10 @@ const ZOOM_PER_NOTCH: f64 = 1.2;
 /// Orbit-drag inertia: angular velocity decay rate (1/s).
 const SPIN_DECAY: f32 = 5.0;
 const EASE_RATE: f64 = 6.0;
+/// Orbit-drag sensitivity, radians per mouse-motion unit.
+const ORBIT_RAD_PER_PX: f32 = 0.002;
+/// Pan-drag sensitivity: 1.0 = the focus point tracks the cursor exactly.
+const PAN_SCALE: f32 = 0.5;
 
 /// Orbit state. The camera always looks at the render-space origin.
 #[derive(Resource, Debug)]
@@ -152,7 +156,7 @@ fn mouse_input(
     let dt = time.delta_secs().max(1e-4);
     let lim = 89f32.to_radians();
     if orbit {
-        let (dy, dp) = (-d.x * 0.005, d.y * 0.005);
+        let (dy, dp) = (-d.x * ORBIT_RAD_PER_PX, d.y * ORBIT_RAD_PER_PX);
         cam.yaw += dy;
         cam.pitch = (cam.pitch + dp).clamp(-lim, lim);
         // Track drag velocity (smoothed) so releasing the button keeps spinning gently.
@@ -173,7 +177,7 @@ fn mouse_input(
         // Approximate world units per pixel at the focus distance (fov 45 degrees).
         let dist_units = (cam.distance_m / METERS_PER_UNIT) as f32;
         let k = 2.0 * (std::f32::consts::FRAC_PI_8).tan() * dist_units / window.height().max(1.0);
-        let v = (-camera.right() * d.x + camera.up() * d.y) * k;
+        let v = (-camera.right() * d.x + camera.up() * d.y) * k * PAN_SCALE;
         *focus = Focus::Free(origin.0 + from_render(v));
     }
     let lines = match scroll.unit {
